@@ -25,7 +25,11 @@ The UISP plugin **Settings** form contains the CRM username and password attribu
 - **Logs** — Searchable, level-filtered viewer for `data/plugin.log` with download and clear actions.
 - **Settings** — In-app global settings for CRM attribute keys, CRM status tagging (enable/disable, custom tag prefix, and tag colors with live preview), global **Dry-Run Mode**, suspended-service disabling toggle, HTTP timeout, and max retained log lines.
 
-Each router has one **Role**. A **Main** router syncs from CRM. A **Mirror** gets exactly the accounts on the main router; when the main router is unavailable, mirrors fall back to syncing from CRM. CRM status tags follow the main router only, so a mirror that fails never marks a client as an error. The exact plan groups must already exist on each router. **Read-only** routers are skipped by scheduled sync and cannot receive manual pushes.
+Each router has one **Role**. A **Main** router syncs from CRM; its plan groups must already exist. A **Mirror** copies the main router: its User Manager groups (missing ones created, changed ones updated) and this CRM's accounts. When the main router is down, the first mirror that answers takes over as acting main for that sync: it syncs from CRM, other mirrors copy it, and CRM status tags follow it (logged as `[FAILOVER]`). The main takes over again once it is back. A mirror that fails never marks a client as an error. **Read-only** routers are skipped by scheduled sync and cannot receive manual pushes.
+
+Several UISP CRMs can share one User Manager: each plugin stamps its users with its own **Branch / Instance ID** and never touches users stamped by another branch. When you change the Branch ID, the old ID is remembered, so users stamped with it stay this CRM's and are re-stamped on the next sync. If users from an earlier ID were never remembered, Settings → Doctor lists the branch and its **Fix** claims it; only do that for an ID this CRM really used.
+
+**Fix Tags** (next to Sync All Routers) re-tags every client in CRM from the main router's current state without changing any router. **Test** pings the router, checks the API port, then logs in to User Manager, and shows a likely fix when a step fails (for example the `/ip service` "available-from" list when the router drops the API connection).
 
 User Manager mirroring requires the main router's API account to have the RouterOS `sensitive` policy so the plugin can read managed passwords. Keep that account limited to the RouterOS permissions needed for this plugin.
 

@@ -110,7 +110,14 @@ final class RouterOsApiClient
         }
         stream_set_timeout($socket, $this->timeout);
         $this->socket = $socket;
-        $this->login();
+        try {
+            $this->login();
+        } catch (RuntimeException $e) {
+            // Dropped before answering the login: RouterOS refusing this client (available-from, max-sessions) or a TLS port, not bad credentials.
+            if ($e->getMessage() !== 'RouterOS API connection closed unexpectedly') throw $e;
+            $this->close();
+            throw new RuntimeException('RouterOS API closed the connection during login');
+        }
     }
 
     private function login(): void

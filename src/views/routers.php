@@ -64,6 +64,10 @@ $editingAllowedPlans = parseAllowedPlans($editing['allowedPlans'] ?? []);
                         </td>
                         <td>
                             <?= $statusBadge((string) ($router['lastStatus'] ?? 'not tested')) ?>
+                            <?php $hint = strpos((string) ($router['lastStatus'] ?? ''), 'error') === 0 ? routerErrorHint((string) $router['lastStatus'], $router) : ''; ?>
+                            <?php if ($hint !== ''): ?>
+                                <div class="help" style="margin-top:4px; max-width:420px;">Possible fix: <?= $escape($hint) ?></div>
+                            <?php endif; ?>
                             <?php if (!empty($router['lastChecked'])): ?>
                                 <div class="muted" style="margin-top:3px;"><?= $escape($router['lastChecked']) ?></div>
                             <?php endif; ?>

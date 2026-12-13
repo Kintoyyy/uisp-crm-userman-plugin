@@ -160,17 +160,19 @@ function parseBridgeClientName(string $comment): string
     return '';
 }
 
-// Random IDs the plugin generated itself when UISP wiped config.json; they were never a real branch, so they are
-// reclaimable like unbranded users (the next sync re-stamps them with the current branch).
+// Random ID the plugin generates when no Branch ID is set (Doctor warns about it).
 function isAutoBranchId(string $branch): bool
 {
     return (bool) preg_match('/^branch-[0-9a-f]{6}$/', $branch);
 }
 
+// Several CRMs can share one User Manager: a user stamped with any other branch belongs to that CRM and is never
+// touched. The only exceptions are IDs this CRM itself used before (formerBranchIds: recorded when the Branch ID
+// changes, or claimed in the Doctor); the next sync re-stamps those users with the current ID.
 function otherOwnerBranch(string $comment, array $settings): ?string
 {
     $ownerBranch = parseOwnerBranch($comment);
-    if ($ownerBranch === null || $ownerBranch === '' || isAutoBranchId($ownerBranch)) {
+    if ($ownerBranch === null || $ownerBranch === '' || in_array($ownerBranch, $settings['formerBranchIds'] ?? [], true)) {
         return null;
     }
     $myBranch = normalizeBranchId($settings['branchId'] ?? '');
@@ -187,7 +189,7 @@ function isOwnedByInstance(string $comment, array $settings, bool $allowLegacy =
     if ($ownerBranch === $myBranch) {
         return true;
     }
-    return $allowLegacy && ($ownerBranch === '' || isAutoBranchId($ownerBranch));
+    return $allowLegacy && ($ownerBranch === '' || in_array($ownerBranch, $settings['formerBranchIds'] ?? [], true));
 }
 
 function crmClientDisplayName(array $client): string
@@ -302,12 +304,20 @@ function pluginSettings(string $root): array
         'httpTimeout' => max(5, min(300, (int) ($raw['httpTimeout'] ?? $defaults['httpTimeout']))),
         'maxLogLines' => max(50, min(5000, (int) ($raw['maxLogLines'] ?? $defaults['maxLogLines']))),
         'webhookToken' => $webhookToken,
+        'formerBranchIds' => array_values(array_filter(array_map('normalizeBranchId', (array) ($raw['formerBranchIds'] ?? [])))),
     ];
 }
 
 function savePluginSettings(string $root, array $updates): array
 {
-    $merged = array_merge(rawPluginSettings($root), $updates);
+    $raw = rawPluginSettings($root);
+    $oldBranch = normalizeBranchId($raw['branchId'] ?? '');
+    if (isset($updates['branchId']) && $oldBranch !== '' && $oldBranch !== normalizeBranchId($updates['branchId'])) {
+        // Users stamped with the old ID stay this CRM's (see otherOwnerBranch).
+        $former = array_merge((array) ($updates['formerBranchIds'] ?? $raw['formerBranchIds'] ?? []), [$oldBranch]);
+        $updates['formerBranchIds'] = array_values(array_diff(array_unique($former), [normalizeBranchId($updates['branchId'])]));
+    }
+    $merged = array_merge($raw, $updates);
     saveJsonFile($root . '/data/settings.json', $merged);
     // Keep UISP's own file in step so its System → Plugins form shows the same attribute names.
     $configPath = $root . '/data/config.json';
@@ -454,12 +464,26 @@ function crmList(string $base, string $appKey, string $path, int $timeout = 60):
 function mainRouter(array $routers): ?array
 {
     $eligible = array_values(array_filter($routers, static function ($r) {
-        return !empty($r['enabled']) && empty($r['paused']) && ($r['syncMode'] ?? 'auto') !== 'read_only';
+        return !empty($r['enabled']) && empty($r['paused']) && !in_array($r['syncMode'] ?? 'auto', ['read_only', 'mirror'], true);
     }));
     usort($eligible, static function ($a, $b) {
         return ((int) ($a['priority'] ?? 1) <=> (int) ($b['priority'] ?? 1)) ?: strcmp((string) ($a['name'] ?? ''), (string) ($b['name'] ?? ''));
     });
     return $eligible[0] ?? null;
+}
+
+// Routers a sync uses, main routers first: mirrors run after them so they know whether a main answered.
+function syncRouters(array $routers): array
+{
+    $eligible = array_values(array_filter($routers, static function ($r) {
+        return !empty($r['enabled']) && empty($r['paused']) && ($r['syncMode'] ?? 'auto') !== 'read_only';
+    }));
+    usort($eligible, static function ($a, $b) use ($routers) {
+        return ((routerRole($a, $routers) !== 'main') <=> (routerRole($b, $routers) !== 'main'))
+            ?: ((int) ($a['priority'] ?? 1) <=> (int) ($b['priority'] ?? 1))
+            ?: strcmp((string) ($a['name'] ?? ''), (string) ($b['name'] ?? ''));
+    });
+    return $eligible;
 }
 
 // What the form calls a router's Role, read from the stored priority/syncMode the sync uses:
@@ -581,6 +605,85 @@ function routerCall(array $router, string $method, string $path, ?array $body = 
         $body = null;
     }
     return routerRequest($address['url'], $method, $fullPath, $username, $password, $verifyTls, $body, $timeout);
+}
+
+// Likely cause and fix for a router connection error (Test button, router list, Doctor). '' when there is no hint.
+function routerErrorHint(string $error, array $router): string
+{
+    $protocol = routerProtocol($router);
+    $port = (int) ($router['port'] ?? routerDefaultPort($protocol));
+    $service = ['api' => 'api', 'api_ssl' => 'api-ssl', 'rest_http' => 'www', 'rest_https' => 'www-ssl'][$protocol] ?? 'api';
+    $e = strtolower($error);
+    $has = static function (string ...$needles) use ($e): bool {
+        foreach ($needles as $needle) if (strpos($e, $needle) !== false) return true;
+        return false;
+    };
+    if ($has('login failed', 'http 401', 'invalid user')) {
+        return 'Check the API username and password. The router user\'s group needs the ' . ($service === 'api' || $service === 'api-ssl' ? 'api' : 'rest-api') . ', read and write policies (plus sensitive on a main router that mirrors copy from).';
+    }
+    if ($has('closed', 'reset', 'empty reply')) {
+        return 'The router accepted the connection, then dropped it. Usually /ip service ' . $service . ' has an "available-from" list without this UISP server\'s IP, the port belongs to another service (8728 is api, 8729 is api-ssl), or the service hit max-sessions. Check with /ip service print detail.';
+    }
+    if ($has('refused')) {
+        return 'Nothing answers on port ' . $port . '. Enable the service (/ip service enable ' . $service . '), check its port, or the NAT rule if the router is behind one.';
+    }
+    if ($has('read timed out')) {
+        return 'The router answered but too slowly. Raise the HTTP timeout in Settings or check the router\'s CPU load.';
+    }
+    if ($has('timed out', 'timeout', 'no route', 'unreachable')) {
+        return 'No answer from ' . ($router['host'] ?? 'the router') . '. Check the route or VPN from the UISP server to it, and that its firewall input chain accepts TCP ' . $port . ' from UISP.';
+    }
+    if ($has('resolve', 'getaddrinfo', 'name or service')) {
+        return 'The host name does not resolve from the UISP server. Use the router\'s IP address.';
+    }
+    if ($has('ssl', 'tls', 'certificate')) {
+        return 'TLS failed. Untick certificate verification for a self-signed certificate, or check the certificate on /ip service ' . $service . '.';
+    }
+    if ($has('no such command', 'http 404')) {
+        return 'User Manager is missing. Install the user-manager package (RouterOS v7) on this router.';
+    }
+    return '';
+}
+
+// ICMP ping with the system ping command: milliseconds, -1.0 for no reply, null when ping cannot run in this container.
+function pingHost(string $host): ?float
+{
+    if (!function_exists('exec') || preg_match('/(^|,)\s*exec\s*(,|$)/', (string) ini_get('disable_functions'))) return null;
+    $output = [];
+    $code = 0;
+    @exec('ping -c 1 -W 2 ' . escapeshellarg($host) . ' 2>&1', $output, $code);
+    $text = implode("\n", $output);
+    if (preg_match('/time[=<]\s*([\d.]+)\s*ms/', $text, $m)) return (float) $m[1];
+    return $code === 1 && !preg_match('/permi|not found|unknown|bad address/i', $text) ? -1.0 : null;
+}
+
+// The Test button: ping, then the TCP port, then User Manager over the API. Each step says how far the connection got.
+function testRouterConnection(array $router, int $timeout): array
+{
+    $protocol = routerProtocol($router);
+    $address = routerAddress((string) ($router['host'] ?? ''), (int) ($router['port'] ?? routerDefaultPort($protocol)), $protocol);
+    $steps = [];
+    $ping = pingHost($address['host']);
+    if ($ping !== null) $steps[] = $ping >= 0 ? sprintf('ping %.0f ms', $ping) : 'no ping reply (ICMP may be blocked)';
+    $started = microtime(true);
+    $errno = 0;
+    $errstr = '';
+    $socket = @fsockopen($address['host'], $address['port'], $errno, $errstr, min(10, $timeout));
+    if (!$socket) {
+        $reason = $errstr !== '' ? $errstr : 'connection timed out';
+        $steps[] = 'port ' . $address['port'] . ' unreachable (' . $reason . ')';
+        return ['ok' => false, 'message' => implode('; ', $steps), 'hint' => routerErrorHint($reason, $router)];
+    }
+    fclose($socket);
+    $steps[] = sprintf('port %d open in %.0f ms', $address['port'], (microtime(true) - $started) * 1000);
+    try {
+        $groups = routerCall($router, 'GET', 'user-manager/user/group', null, $timeout);
+        $users = routerCall($router, 'GET', 'user-manager/user', null, $timeout);
+    } catch (Throwable $e) {
+        $steps[] = $e->getMessage();
+        return ['ok' => false, 'message' => implode('; ', $steps), 'hint' => routerErrorHint($e->getMessage(), $router)];
+    }
+    return ['ok' => true, 'message' => routerProtocolLabel($protocol) . ' connected; ' . count($groups) . ' groups, ' . count($users) . ' users (' . implode('; ', $steps) . ')', 'hint' => ''];
 }
 
 function routerRecordId($id): string
@@ -1842,6 +1945,21 @@ function syncOneRouter(string $root, array $config, array $router, array &$manag
     ];
 }
 
+// Copies one User Manager group's settings from the main router; returns 'created', 'updated' or '' (already the same).
+function mirrorGroup(array $router, array $source, ?array $current, int $timeout, bool $dryRun): string
+{
+    $fields = array_map('strval', array_intersect_key($source, array_flip(['name', 'attributes', 'inner-auths', 'outer-auths', 'comment'])));
+    if ($current === null) {
+        if (!$dryRun) routerCall($router, 'PUT', 'user-manager/user/group', array_filter($fields, 'strlen'), $timeout);
+        return 'created';
+    }
+    $changes = [];
+    foreach ($fields as $key => $value) if ((string) ($current[$key] ?? '') !== $value) $changes[$key] = $value;
+    if (!$changes) return '';
+    if (!$dryRun) routerCall($router, 'PATCH', 'user-manager/user/group', $changes, $timeout, (string) ($current['.id'] ?? ''));
+    return 'updated';
+}
+
 function mirrorRouter(string $root, array $main, array $router, array &$managedState, bool $dryRun = false, ?array $settings = null): array
 {
     $settings = $settings ?? pluginSettings($root);
@@ -1869,6 +1987,18 @@ function mirrorRouter(string $root, array $main, array $router, array &$managedS
     $counts = ['created' => 0, 'updated' => 0, 'disabled' => 0, 'removed' => 0, 'groupBindings' => 0, 'skipped' => 0];
     $statuses = [];
     $planActions = [];
+    // A mirror follows the main router's groups: missing ones are created, changed ones updated (extra ones are left alone).
+    foreach ($sourceGroups as $groupName => $sourceGroup) {
+        try {
+            $done = mirrorGroup($router, $sourceGroup, $groupsByName[$groupName] ?? null, $timeout, $dryRun);
+        } catch (Throwable $groupError) {
+            $planActions[] = ['action' => 'skip', 'username' => '—', 'group' => $groupName, 'disabled' => false, 'detail' => 'Could not copy group from ' . $main['name'] . ': ' . $groupError->getMessage()];
+            continue;
+        }
+        if ($done === '') continue;
+        $groupsByName[$groupName] = $sourceGroup;
+        $planActions[] = ['action' => $done === 'created' ? 'create' : 'update', 'username' => '—', 'group' => $groupName, 'disabled' => false, 'detail' => 'Group ' . $done . ' from ' . $main['name']];
+    }
     foreach ($sourceState as $serviceId => $managed) {
         $name = (string) ($managed['username'] ?? '');
         $source = $sourceUsers[$name] ?? null;
@@ -2173,13 +2303,8 @@ function syncSingleServiceUnlocked(string $root, string $serviceId, ?bool $dryRu
     $dryRun = $dryRunOverride !== null ? $dryRunOverride : !empty($settings['dryRun']);
     $routers = routerList($root, $settings);
     if (!$routers) throw new RuntimeException('No MikroTik routers configured.');
-    $eligible = array_values(array_filter($routers, static function ($r) {
-        return !empty($r['enabled']) && empty($r['paused']) && ($r['syncMode'] ?? 'auto') !== 'read_only';
-    }));
+    $eligible = syncRouters($routers);
     if (!$eligible) throw new RuntimeException('No enabled, unpaused routers available.');
-    usort($eligible, static function ($a, $b) {
-        return ((int) ($a['priority'] ?? 1) <=> (int) ($b['priority'] ?? 1)) ?: strcmp((string) $a['name'], (string) $b['name']);
-    });
 
     $runtime = readJson($root . '/ucrm.json');
     $appKey = trim((string) ($runtime['pluginAppKey'] ?? ''));
@@ -2258,14 +2383,19 @@ function syncSingleServiceUnlocked(string $root, string $serviceId, ?bool $dryRu
     $serviceIssues = [];
     $serviceStatus = ($lifecycle === null || $lifecycle === 'remove' || ($status === 2 && $lifecycle === 'keep')) ? 'no_service' : 'synced';
     $routerFailed = false;
-    // Only the main tier (lowest priority number) sets the tag status; backup issues are still recorded as reasons.
-    $primaryPriority = (int) ($eligible[0]['priority'] ?? 1);
+    // The main router sets the tag status; while every main is down, the first mirror that answers stands in.
+    // Other mirrors' issues are still recorded as reasons.
+    $baseStatus = $serviceStatus;
+    $source = null; // the router that answered as main; mirrors copy missing groups from it
 
     foreach ($eligible as $router) {
         $rid = (string) $router['id'];
         $rname = (string) ($router['name'] ?? 'Router');
-        $isPrimary = (int) ($router['priority'] ?? 1) === $primaryPriority;
+        $isMain = routerRole($router, $routers) === 'main';
+        $isPrimary = $isMain || $source === null;
+        if (!$isMain && $isPrimary) $serviceStatus = $baseStatus; // standing in: the down main's error no longer applies
         $statusBeforeRouter = $serviceStatus;
+        $threw = false;
         $managed = $managedState[$rid] ?? [];
         $previous = $managed[$serviceId] ?? null;
         $previousName = is_array($previous) ? (string) ($previous['username'] ?? '') : '';
@@ -2321,6 +2451,11 @@ function syncSingleServiceUnlocked(string $root, string $serviceId, ?bool $dryRu
             }
             // Check group exists (single filtered query!)
             $groupRows = routerCall($router, 'GET', 'user-manager/user/group', ['name' => $group], $timeout);
+            if (!$groupRows && !$isMain && $source !== null) {
+                // Mirrors follow the main router's groups.
+                $groupRows = routerCall($source, 'GET', 'user-manager/user/group', ['name' => $group], $timeout);
+                if ($groupRows) mirrorGroup($router, $groupRows[0], null, $timeout, $dryRun);
+            }
             if (!$groupRows) {
                 $out['skipped']++;
                 $serviceStatus = 'error';
@@ -2421,12 +2556,14 @@ function syncSingleServiceUnlocked(string $root, string $serviceId, ?bool $dryRu
             ];
             if (!$dryRun) $managedState[$rid] = $managed;
         } catch (Throwable $routerErr) {
+            $threw = true;
             $routerFailed = true;
             $serviceStatus = 'error';
             $serviceIssues[] = $rname . ': ' . $routerErr->getMessage();
         } finally {
-            // Runs on every `continue` inside the try too, so backup skips/errors never change the status.
+            // Runs on every `continue` inside the try too, so mirror skips/errors never change the status.
             if (!$isPrimary) $serviceStatus = $statusBeforeRouter;
+            elseif (!$threw && $source === null) $source = $router;
         }
     }
 
@@ -2527,6 +2664,38 @@ function syncPlugin(string $root, ?string $targetRouterId = null, ?bool $dryRunO
     }
 }
 
+// The Fix tags button: re-tags every client from what a sync would report for the main router right now. It is a dry
+// run, so no router changes; while every main is down, the first mirror that answers decides, as in a sync.
+function fixCrmTags(string $root): int
+{
+    $lockHandle = @fopen($root . '/data/sync.lock', 'c+');
+    if (!$lockHandle) throw new RuntimeException('Cannot open data/sync.lock.');
+    if (!flock($lockHandle, LOCK_EX | LOCK_NB)) {
+        fclose($lockHandle);
+        throw new RuntimeException('A sync is running. Try Fix tags again when it finishes; the sync updates tags too.');
+    }
+    try {
+        $settings = pluginSettings($root);
+        if (empty($settings['enableCrmTags'])) throw new RuntimeException('CRM status tags are turned off in Settings.');
+        $routers = routerList($root, $settings);
+        $managedState = loadManagedState($root, $routers);
+        $lastError = null;
+        foreach (syncRouters($routers) as $router) {
+            try {
+                $result = syncOneRouter($root, $settings, $router, $managedState, true);
+            } catch (Throwable $e) {
+                $lastError = $e;
+                continue;
+            }
+            return writeCrmStatusTags($result['crmBase'], $result['appKey'], $result['services'], $result['serviceStatuses'], $settings, $result['clients'] ?? null);
+        }
+        throw new RuntimeException('No router could be read' . ($lastError ? ': ' . $lastError->getMessage() : '.'));
+    } finally {
+        flock($lockHandle, LOCK_UN);
+        fclose($lockHandle);
+    }
+}
+
 // Webhooks only enqueue here, so a slow or hung router never holds CRM PHP workers or webhook delivery.
 function queueWebhookSync(string $root, string $serviceId): void
 {
@@ -2598,18 +2767,17 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
     $routers = routerList($root, $settings);
     if (!$routers) throw new RuntimeException('Add an enabled MikroTik User Manager router in the router manager first');
     $managedState = loadManagedState($root, $routers);
-    $eligible = array_values(array_filter($routers, function ($router) use ($targetRouterId) {
-        return $targetRouterId !== null
-            ? (string) $router['id'] === $targetRouterId && !empty($router['enabled']) && ($router['syncMode'] ?? 'auto') !== 'read_only'
-            : !empty($router['enabled']) && empty($router['paused']) && ($router['syncMode'] ?? 'auto') !== 'read_only';
-    }));
+    $eligible = $targetRouterId !== null
+        ? array_values(array_filter($routers, function ($router) use ($targetRouterId) {
+            return (string) $router['id'] === $targetRouterId && !empty($router['enabled']) && ($router['syncMode'] ?? 'auto') !== 'read_only';
+        }))
+        : syncRouters($routers);
     if (!$eligible) throw new RuntimeException('No enabled, unpaused User Manager routers are available');
-    usort($eligible, function ($a, $b) {
-        return ((int) ($a['priority'] ?? 1) <=> (int) ($b['priority'] ?? 1)) ?: strcmp((string) $a['name'], (string) $b['name']);
-    });
     $forceDirect = $targetRouterId !== null;
-    $main = $eligible[0];
-    $mainResult = null;
+    // The router mirrors copy: the first main router that synced, or while every main is down, the first mirror that did.
+    $source = null;
+    $standIn = '';
+    $mainErrors = [];
     $out = [
         'dryRun' => $dryRun,
         'created' => 0,
@@ -2628,28 +2796,17 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
     $crmCache = null;
     $crmBase = '';
     $appKey = '';
-    // CRM tags follow the main tier (lowest priority number); backup RADIUS results never mark a client as an error.
-    $primaryPriority = (int) ($main['priority'] ?? 1);
-    foreach ($routers as $r) {
-        if (!empty($r['enabled']) && empty($r['paused']) && ($r['syncMode'] ?? 'auto') !== 'read_only') {
-            $primaryPriority = min($primaryPriority, (int) ($r['priority'] ?? 1));
-        }
-    }
-    $primaryRan = false;
-    $primaryFailed = false;
+    // CRM tags follow the main router (or the mirror standing in for it); other mirrors never mark a client as an error.
     $seenServices = [];
     $routerErrors = [];
     $diagByService = [];
     foreach ($eligible as $router) {
         $id = (string) $router['id'];
-        $isPrimary = (int) ($router['priority'] ?? 1) === $primaryPriority;
-        $primaryRan = $primaryRan || $isPrimary;
+        $isMain = routerRole($router, $routers) === 'main';
+        $isPrimary = $isMain || (!$forceDirect && $source === null);
         try {
-            $shouldMirror = !$forceDirect && $router !== $main &&
-                (($router['syncMode'] ?? 'auto') === 'mirror' ||
-                    (($router['syncMode'] ?? 'auto') === 'auto' && (int) ($router['priority'] ?? 1) > (int) ($main['priority'] ?? 1)));
-            if ($shouldMirror && $mainResult !== null) {
-                $result = mirrorRouter($root, $main, $router, $managedState, $dryRun, $settings);
+            if (!$forceDirect && !$isMain && $source !== null) {
+                $result = mirrorRouter($root, $source, $router, $managedState, $dryRun, $settings);
                 $counts = $result['counts'];
                 $routerStatuses = $result['serviceStatuses'];
                 $modeLabel = 'mirror';
@@ -2657,7 +2814,11 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
                 $result = syncOneRouter($root, $settings, $router, $managedState, $dryRun, $crmCache);
                 $counts = $result['counts'];
                 $routerStatuses = $result['serviceStatuses'];
-                $modeLabel = 'crm';
+                $modeLabel = $isMain || $forceDirect ? 'crm' : 'acting main';
+                if ($isPrimary && $source === null) {
+                    $source = $router;
+                    if (!$isMain) $standIn = (string) $router['name'];
+                }
                 if ($crmCache === null && isset($result['services'], $result['clients'], $result['plans'])) {
                     $crmCache = [
                         'services' => $result['services'],
@@ -2671,9 +2832,6 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
                     $clients = $result['clients'] ?? null;
                     $crmBase = $result['crmBase'];
                     $appKey = $result['appKey'];
-                }
-                if ($router === $main) {
-                    $mainResult = $result;
                 }
             }
             foreach ($counts as $key => $value) if (isset($out[$key])) $out[$key] += (int) $value;
@@ -2704,7 +2862,7 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
                     $diagByService[$asid]['reasons'][] = $reasonText;
                 }
             }
-            $prefix = $dryRun ? 'dry-run — ' : 'ok — ';
+            $prefix = ($dryRun ? 'dry-run — ' : 'ok — ') . ($modeLabel === 'acting main' ? 'acting main (main router down): ' : '');
             $statusLine = sprintf('%s%d created, %d updated, %d removed', $prefix, $counts['created'] ?? 0, $counts['updated'] ?? 0, $counts['removed'] ?? 0);
             $out['routerResults'][$router['name']] = $statusLine;
             $out['routerPlans'][$id] = [
@@ -2720,7 +2878,7 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
                 $router['lastChecked'] = gmdate('c');
             }
         } catch (Throwable $error) {
-            if ($isPrimary) $primaryFailed = true;
+            if ($isMain) $mainErrors[] = (string) $router['name'];
             $routerErrors[] = (string) $router['name'] . ': ' . $error->getMessage();
             $statusLine = 'error — ' . $error->getMessage();
             $out['routerResults'][$router['name']] = $statusLine;
@@ -2744,8 +2902,12 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
     }
     if (!$dryRun) {
         saveRouterList($root, $routers);
-        // Only a main-router failure marks services as errors; backups that failed are still listed in diagnostics.
-        if (!$forceDirect && $primaryFailed) foreach (array_keys($seenServices) as $serviceId) $allStatuses[$serviceId] = 'error';
+        if ($standIn !== '') {
+            appendPluginLog($root, gmdate('c') . ' [FAILOVER] ' . implode(', ', $mainErrors) . ' down; ' . $standIn . ' synced from CRM as acting main and CRM tags follow it.', $settings);
+        } elseif (!$forceDirect && $mainErrors) {
+            // One of several main routers failed while another worked: its users are missing there, so flag them.
+            foreach (array_keys($seenServices) as $serviceId) $allStatuses[$serviceId] = 'error';
+        }
         if ($services) {
             $clientIdBySvc = [];
             foreach ($services as $sRow) {
@@ -2764,8 +2926,8 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
             'globalError' => implode(' | ', $routerErrors),
             'services' => $diagByService,
         ]);
-        // Skip tags when no main-tier router ran (e.g. a push to a backup) or nothing usable came back, instead of resetting every client.
-        if (!empty($settings['enableCrmTags']) && $services && $crmBase && $appKey && $primaryRan && $allStatuses) {
+        // Skip tags when no router synced as main (all down, or a push to a mirror) instead of resetting every client.
+        if (!empty($settings['enableCrmTags']) && $services && $crmBase && $appKey && $source !== null && $allStatuses) {
             try {
                 $out['crmTagsUpdated'] = writeCrmStatusTags($crmBase, $appKey, $services, $allStatuses, $settings, $clients);
             } catch (Throwable $tagError) {
@@ -2794,7 +2956,20 @@ function runDoctor(string $root, array $settings, array $runtime, array $routers
 
     isAutoBranchId((string) $settings['branchId'])
         ? $add('Branch ID', 'warn', '"' . $settings['branchId'] . '" was generated automatically. Enter your real branch ID in the form below and save.')
-        : $add('Branch ID', 'ok', 'Router users are stamped ' . pluginOwnerTag($settings) . '.');
+        : $add('Branch ID', 'ok', 'Router users are stamped ' . pluginOwnerTag($settings) . '.' . ($settings['formerBranchIds']
+            ? ' Users stamped ' . implode(', ', $settings['formerBranchIds']) . ' (IDs this CRM used before) are also this CRM\'s and get re-stamped.'
+            : ''));
+
+    // Users another branch owns are never touched (several CRMs can share one User Manager). The last sync lists them.
+    $otherBranches = [];
+    foreach ((loadSyncDiagnostics($root)['services'] ?? []) as $diag) {
+        foreach ((array) ($diag['reasons'] ?? []) as $reason) {
+            if (preg_match('/another UISP branch \("([^"]+)"\)/', (string) $reason, $m)) $otherBranches[$m[1]][(string) ($diag['serviceId'] ?? '')] = true;
+        }
+    }
+    foreach ($otherBranches as $branch => $services) {
+        $add('Branch "' . $branch . '"', 'warn', count($services) . ' service(s) skipped: the router already has their username, stamped by branch "' . $branch . '". If another CRM uses that branch, leave it: change the PPPoE username in one CRM. If this CRM used that ID before, Fix claims it and the next sync re-stamps those users as "' . $settings['branchId'] . '".', 'claim-branch:' . $branch);
+    }
 
     // --- Sanity checks: configuration that connects fine but still makes syncs skip or fail. ---
     $userAttr = (string) $settings['usernameAttribute'];
@@ -2893,7 +3068,12 @@ function runDoctor(string $root, array $settings, array $runtime, array $routers
     });
     if (!$active) $add('Routers', 'error', 'No enabled, unpaused router can sync. Add or resume one in the Routers tab.');
     $usesSuspendGroup = in_array('group', [$settings['suspendedAction'], $settings['pausedAction'], $settings['endedAction']], true);
-    foreach ($routers as $r) {
+    $mainGroups = []; // mirrors copy these, so they do not count as missing there
+    $byMainFirst = $routers;
+    usort($byMainFirst, static function ($a, $b) use ($routers) {
+        return (routerRole($a, $routers) !== 'main') <=> (routerRole($b, $routers) !== 'main');
+    });
+    foreach ($byMainFirst as $r) {
         $name = (string) ($r['name'] ?? 'Router');
         if (empty($r['enabled']) || !empty($r['paused'])) {
             $add('Router: ' . $name, 'info', 'Disabled or paused, so it is skipped.');
@@ -2903,7 +3083,9 @@ function runDoctor(string $root, array $settings, array $runtime, array $routers
         $started = microtime(true);
         try {
             $groups = array_column(routerCall($r, 'GET', 'user-manager/user/group', null, 5), 'name');
-            $add('Router: ' . $name . ' (' . $role . ')', 'ok', sprintf('User Manager answered in %.1fs.', microtime(true) - $started));
+            if ($role === 'main' && !$mainGroups) $mainGroups = $groups;
+            if ($role === 'mirror') $groups = array_merge($groups, $mainGroups);
+            $add('Router: ' . $name . ' (' . $role . ')', 'ok', sprintf('User Manager answered in %.1fs.', microtime(true) - $started) . ($role === 'mirror' ? ' Groups and users are copied from the main router.' : ''));
             if ($planNames !== null && $role !== 'read-only') {
                 // Groups each plan maps to on this router (bindings and plan allowlist applied), plus the suspend group if used.
                 $allowed = parseAllowedPlans($r['allowedPlans'] ?? []);
@@ -2918,9 +3100,9 @@ function runDoctor(string $root, array $settings, array $runtime, array $routers
                     : $add('Groups on ' . $name, 'ok', 'Every active CRM plan has its User Manager group.');
             }
         } catch (Throwable $e) {
-            $add('Router: ' . $name . ' (' . $role . ')', $role === 'main' ? 'error' : 'warn', $e->getMessage() . ($role === 'main'
-                ? '. Until this works, its services are tagged UM: error.'
-                : '. CRM tags are not affected; only this router misses updates.'));
+            $add('Router: ' . $name . ' (' . $role . ')', $role === 'main' ? 'error' : 'warn', rtrim(trim($e->getMessage() . '. ' . routerErrorHint($e->getMessage(), $r))) . ($role === 'main'
+                ? ' While it is down, an enabled mirror takes over as main and CRM tags follow it; with no mirror, clients keep their last tag.'
+                : ' CRM tags are not affected; only this router misses updates.'));
         }
     }
     return $rows;

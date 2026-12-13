@@ -562,6 +562,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $crmBase = crmApiBase($runtime);
                 $before = count(crmStatusTagIds($crmBase, $appKey, $settings, false));
                 $msg = 'CRM status tags ready (' . (count(crmStatusTagIds($crmBase, $appKey, $settings)) - $before) . ' created).';
+            } elseif (strpos($fix, 'claim-branch:') === 0) {
+                $claim = normalizeBranchId(substr($fix, strlen('claim-branch:')));
+                if ($claim === '' || $claim === $settings['branchId']) throw new RuntimeException('Nothing to claim.');
+                $settings = savePluginSettings($root, ['formerBranchIds' => array_values(array_unique(array_merge($settings['formerBranchIds'], [$claim])))]);
+                $msg = 'Users stamped "' . $claim . '" are now treated as this CRM\'s; the next sync re-stamps them as "' . $settings['branchId'] . '".';
             } elseif ($fix === 'webhook-queue') {
                 @set_time_limit(0);
                 drainWebhookQueue($root);
@@ -632,6 +637,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'maxLogLines' => (int) $maxLogs,
             ]);
             header('Location: public.php?tab=settings&notice=' . rawurlencode('Global settings saved.'));
+            exit;
+        }
+
+        if ($action === 'fix-tags') {
+            $msg = 'CRM tags fixed: ' . fixCrmTags($root) . ' tag change(s). Routers were not changed.';
+            appendPluginLog($root, gmdate('c') . ' ' . $msg, $settings);
+            header('Location: public.php?tab=' . rawurlencode($returnTab) . '&notice=' . rawurlencode($msg));
             exit;
         }
 
@@ -757,12 +769,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             header('Location: public.php?tab=' . rawurlencode($returnTab) . '&notice=' . rawurlencode($msg));
             exit;
         } elseif ($action === 'test') {
-            $router = $routers[$index];
-            $protocol = routerProtocol($router);
-            $timeout = (int) $settings['httpTimeout'];
-            $groups = routerCall($router, 'GET', 'user-manager/user/group', null, $timeout);
-            $users = routerCall($router, 'GET', 'user-manager/user', null, $timeout);
-            $routers[$index]['lastStatus'] = 'ok — ' . routerProtocolLabel($protocol) . ' connected; ' . count($groups) . ' groups, ' . count($users) . ' users';
+            $test = testRouterConnection($routers[$index], (int) $settings['httpTimeout']);
+            if (!$test['ok']) {
+                // The catch below saves "error — message" as the router's status; the hint shows under it in the list.
+                throw new RuntimeException($test['message'] . ($test['hint'] !== '' ? '. Possible fix: ' . $test['hint'] : ''));
+            }
+            $routers[$index]['lastStatus'] = 'ok — ' . $test['message'];
             $routers[$index]['lastChecked'] = gmdate('c');
             saveRouterList($root, $routers);
             header('Location: public.php?tab=' . rawurlencode($returnTab) . '&notice=' . rawurlencode($routers[$index]['name'] . ': ' . $routers[$index]['lastStatus']));
@@ -785,7 +797,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } catch (Throwable $exception) {
         $error = $exception->getMessage();
         if (($action === 'test' || $action === 'push') && $index !== null) {
-            $routers[$index]['lastStatus'] = 'error — ' . $error;
+            $routers[$index]['lastStatus'] = 'error — ' . preg_replace('/\. Possible fix: .*$/s', '', $error);
             $routers[$index]['lastChecked'] = gmdate('c');
             saveRouterList($root, $routers);
         }
@@ -1517,6 +1529,9 @@ summary { cursor: pointer; color: var(--primary); font-weight: 600; font-size: 1
                 <form class="inline" method="post" action="public.php?tab=<?= $escape($tab) ?>">
                     <input type="hidden" name="csrf" value="<?= $escape($csrf) ?>">
                     <input type="hidden" name="return_tab" value="<?= $escape($tab) ?>">
+                    <?php if (!empty($settings['enableCrmTags'])): ?>
+                        <button class="btn" name="action" value="fix-tags" <?= !$routers ? 'disabled' : '' ?> title="Re-tag every client in CRM from the main router's current state. No router is changed.">Fix Tags</button>
+                    <?php endif; ?>
                     <button class="btn primary" name="action" value="sync-all" <?= !$routers ? 'disabled' : '' ?>>
                         <?= !empty($settings['dryRun']) ? 'Run Dry-Run Sync' : 'Sync All Routers' ?>
                     </button>
