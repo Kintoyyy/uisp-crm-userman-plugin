@@ -1,0 +1,22 @@
+{
+  "verifyRouterTls": "1",
+  "usernameAttribute": "pppoe-username",
+  "passwordAttribute": "pppoe-password",
+  "enableCrmTags": true,
+  "tagPrefix": "UM: ",
+  "tagColorSynced": "#2e7d32",
+  "tagColorNoService": "#546e7a",
+  "tagColorMissingCreds": "#e65100",
+  "tagColorError": "#c62828",
+  "dryRun": false,
+  "adoptExistingUsers": true,
+  "disableSuspended": true,
+  "suspendedAction": "group",
+  "suspendedGroup": "expired",
+  "suspendedGraceDays": 5,
+  "expireActiveWhenOverdue": false,
+  "pausedAction": "disable",
+  "endedAction": "remove",
+  "httpTimeout": 60,
+  "maxLogLines": 500
+}

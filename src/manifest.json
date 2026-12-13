@@ -1,0 +1,53 @@
+{
+  "version": "1",
+  "information": {
+    "name": "uisp-crm-userman-plugin",
+    "displayName": "UISP User Manager Sync",
+    "description": "Sync PPPoE users from UISP CRM to MikroTik User Manager across multiple routers.",
+    "url": "https://github.com/Kintoyyy/uisp-crm-userman-plugin",
+    "version": "2.3.1",
+    "unmsVersionCompliancy": {
+      "min": "1.0.0",
+      "max": null
+    },
+    "author": "Kintoyyy"
+  },
+  "configuration": [
+    {
+      "key": "usernameAttribute",
+      "label": "CRM PPPoE username service attribute",
+      "description": "Service attribute that supplies the User Manager login. Defaults to pppoe-username.",
+      "required": 0
+    },
+    {
+      "key": "passwordAttribute",
+      "label": "CRM PPPoE password service attribute",
+      "description": "Service attribute that supplies the User Manager password. Defaults to pppoe-password.",
+      "required": 0
+    }
+  ],
+  "menu": [
+    {
+      "key": "Network",
+      "label": "MikroTik routers",
+      "type": "admin",
+      "target": "iframe"
+    }
+  ],
+  "widgets": [
+    {
+      "position": "client/overview",
+      "iframeHeight": 380,
+      "iframeUrlParameters": {
+        "widget": "client"
+      }
+    },
+    {
+      "position": "client/service",
+      "iframeHeight": 360,
+      "iframeUrlParameters": {
+        "widget": "service"
+      }
+    }
+  ]
+}
