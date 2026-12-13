@@ -641,7 +641,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if ($action === 'fix-tags') {
-            $msg = 'CRM tags fixed: ' . fixCrmTags($root) . ' tag change(s). Routers were not changed.';
+            $tags = fixCrmTags($root);
+            $msg = 'CRM tags fixed: ' . $tags['changed'] . ' tag change(s). Routers were not changed.' . ($tags['failed'] ? ' Failed: ' . crmTagFailureText($tags) : '');
             appendPluginLog($root, gmdate('c') . ' ' . $msg, $settings);
             header('Location: public.php?tab=' . rawurlencode($returnTab) . '&notice=' . rawurlencode($msg));
             exit;
@@ -675,6 +676,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $result['skipped'],
                 $result['crmTagsUpdated'] ?? 0
             );
+            if (!empty($result['crmTagError'])) $summary .= ' CRM status tags failed: ' . $result['crmTagError'];
             appendPluginLog($root, gmdate('c') . ' ' . $summary, $settings);
             header('Location: public.php?tab=' . rawurlencode($returnTab) . '&notice=' . rawurlencode($summary));
             exit;

@@ -369,6 +369,15 @@ function readPluginLog(string $root, int $limit = 500): array
     return array_reverse($lines);
 }
 
+// The reason an API gave with an error status (CRM: message, RouterOS REST: detail), so logs say why, not just the code.
+function httpErrorDetail(string $raw): string
+{
+    $data = json_decode($raw, true);
+    $text = is_array($data) ? ($data['detail'] ?? $data['message'] ?? '') : '';
+    $text = is_scalar($text) ? trim((string) preg_replace('/\s+/', ' ', (string) $text)) : '';
+    return $text !== '' ? ' (' . substr($text, 0, 160) . ')' : '';
+}
+
 function requestJson(string $url, string $method, array $headers, ?array $body = null, array $options = []): array
 {
     // UISP can rotate the plugin app key (ucrm.json is rewritten) while a long sync is running; once seen, use the new key.
@@ -408,10 +417,10 @@ function requestJson(string $url, string $method, array $headers, ?array $body =
             $freshAppKey = $currentKey;
             return requestJson($url, $method, $headers, $body, $options);
         }
-        throw new RuntimeException($method . ' ' . parse_url($url, PHP_URL_PATH) . ' returned HTTP 401: the CRM rejected the plugin app key in ucrm.json');
+        throw new RuntimeException($method . ' ' . parse_url($url, PHP_URL_PATH) . ' returned HTTP 401' . httpErrorDetail($raw) . ': the CRM refused the plugin app key from ucrm.json');
     }
     if ($status < 200 || $status >= 300) {
-        throw new RuntimeException($method . ' ' . parse_url($url, PHP_URL_PATH) . ' returned HTTP ' . $status);
+        throw new RuntimeException($method . ' ' . parse_url($url, PHP_URL_PATH) . ' returned HTTP ' . $status . httpErrorDetail($raw));
     }
     if ($raw === '') {
         return [];
@@ -735,7 +744,7 @@ function crmStatusTagIds(string $crmBase, string $appKey, array $settings, bool 
     return $tagIds;
 }
 
-function writeCrmStatusTags(string $crmBase, string $appKey, array $services, array $serviceStatuses, ?array $settings = null, ?array $clientsCache = null): int
+function writeCrmStatusTags(string $crmBase, string $appKey, array $services, array $serviceStatuses, ?array $settings = null, ?array $clientsCache = null): array
 {
     $settings = $settings ?? defaultPluginSettings();
     $timeout = (int) ($settings['httpTimeout'] ?? 60);
@@ -764,6 +773,9 @@ function writeCrmStatusTags(string $crmBase, string $appKey, array $services, ar
     $clients = $clientsCache ?? crmList($crmBase, $appKey, 'clients', $timeout);
     $ownedNames = array_keys($colors);
     $updated = 0;
+    $failed = [];
+    $streak = 0;
+    $stopped = false;
     foreach ($clients as $client) {
         if (!isset($client['id']) || enabledValue($client['isLead'] ?? false) || enabledValue($client['isArchived'] ?? false)) {
             continue;
@@ -778,18 +790,59 @@ function writeCrmStatusTags(string $crmBase, string $appKey, array $services, ar
         if (!isset($clientsWithServices[$clientId]) && !$currentOwned) continue;
         $targetKey = $activeStatusByClient[$clientId] ?? 'no_service';
         $target = $defs[$targetKey]['name'] ?? $defs['no_service']['name'];
-        foreach (array_keys($currentOwned) as $name) {
-            if ($name !== $target) {
-                requestJson($crmBase . '/clients/' . rawurlencode($clientId) . '/remove-tag/' . rawurlencode($tagIds[$name]), 'PATCH', $headers, null, ['timeout' => $timeout]);
-                $updated++;
+        try {
+            $updated += applyClientStatusTag($crmBase, $headers, $client, $target, $tagIds, $ownedNames, $timeout);
+            $streak = 0;
+        } catch (Throwable $e) {
+            // One client failing must not leave every other client's tag stale.
+            $failed[$clientId] = $e->getMessage();
+            // Unless the CRM refuses everything (e.g. the app key stopped working): then stop instead of failing per client.
+            if (++$streak >= 5) {
+                $stopped = true;
+                break;
             }
         }
-        if (!isset($currentOwned[$target])) {
-            requestJson($crmBase . '/clients/' . rawurlencode($clientId) . '/add-tag/' . rawurlencode($tagIds[$target]), 'PATCH', $headers, null, ['timeout' => $timeout]);
-            $updated++;
+    }
+    return ['changed' => $updated, 'failed' => $failed, 'stopped' => $stopped];
+}
+
+// Sets one client's status tag and removes this plugin's other status tags. If a call fails, the client is re-read once:
+// the tag may already be right (a webhook sync changed it after the client list was read), else it is retried from there.
+function applyClientStatusTag(string $crmBase, array $headers, array $client, string $target, array $tagIds, array $ownedNames, int $timeout): int
+{
+    $clientUrl = $crmBase . '/clients/' . rawurlencode((string) $client['id']);
+    $changed = 0;
+    for ($attempt = 0; ; $attempt++) {
+        $tagNames = array_map(static function ($tag) { return (string) ($tag['name'] ?? ''); }, array_filter((array) ($client['tags'] ?? []), 'is_array'));
+        $owned = array_values(array_intersect($tagNames, $ownedNames));
+        try {
+            foreach ($owned as $name) {
+                if ($name === $target || !isset($tagIds[$name])) continue;
+                requestJson($clientUrl . '/remove-tag/' . rawurlencode((string) $tagIds[$name]), 'PATCH', $headers, null, ['timeout' => $timeout]);
+                $changed++;
+            }
+            if (!in_array($target, $owned, true) && isset($tagIds[$target])) {
+                requestJson($clientUrl . '/add-tag/' . rawurlencode((string) $tagIds[$target]), 'PATCH', $headers, null, ['timeout' => $timeout]);
+                $changed++;
+            }
+            return $changed;
+        } catch (Throwable $e) {
+            if ($attempt > 0) throw $e;
+            usleep(500000);
+            $client = requestJson($clientUrl, 'GET', $headers, null, ['timeout' => $timeout]);
         }
     }
-    return $updated;
+}
+
+// Log/notice text for clients whose tag could not be set; '' when all went through.
+function crmTagFailureText(array $tags): string
+{
+    if (!$tags['failed']) return '';
+    $items = [];
+    foreach (array_slice($tags['failed'], 0, 3, true) as $clientId => $message) $items[] = 'client #' . $clientId . ': ' . $message;
+    $more = count($tags['failed']) - count($items);
+    return ($tags['stopped'] ? 'stopped after ' . count($tags['failed']) . ' clients in a row failed (the rest keep their tag until the next sync)' : count($tags['failed']) . ' client(s) could not be re-tagged and keep their old tag until the next sync')
+        . ' — ' . implode('; ', $items) . ($more > 0 ? '; and ' . $more . ' more' : '');
 }
 
 function writeSingleClientStatusTag(string $crmBase, string $appKey, string $clientId, string $targetKey, array $settings): int
@@ -805,26 +858,8 @@ function writeSingleClientStatusTag(string $crmBase, string $appKey, string $cli
         return 0;
     }
     $tagIds = crmStatusTagIds($crmBase, $appKey, $settings);
-    $ownedNames = array_column($defs, 'name');
-    $currentOwned = [];
-    foreach (($client['tags'] ?? []) as $tag) {
-        if (is_array($tag) && in_array((string) ($tag['name'] ?? ''), $ownedNames, true)) {
-            $currentOwned[(string) $tag['name']] = true;
-        }
-    }
     $target = $defs[$targetKey]['name'] ?? $defs['no_service']['name'];
-    $updated = 0;
-    foreach (array_keys($currentOwned) as $name) {
-        if ($name !== $target && isset($tagIds[$name])) {
-            requestJson($crmBase . '/clients/' . rawurlencode($clientId) . '/remove-tag/' . rawurlencode($tagIds[$name]), 'PATCH', $headers, null, ['timeout' => $timeout]);
-            $updated++;
-        }
-    }
-    if (!isset($currentOwned[$target]) && isset($tagIds[$target])) {
-        requestJson($crmBase . '/clients/' . rawurlencode($clientId) . '/add-tag/' . rawurlencode($tagIds[$target]), 'PATCH', $headers, null, ['timeout' => $timeout]);
-        $updated++;
-    }
-    return $updated;
+    return applyClientStatusTag($crmBase, $headers, $client, $target, $tagIds, array_column($defs, 'name'), $timeout);
 }
 
 function serviceAttributes(array $service): array
@@ -2666,7 +2701,7 @@ function syncPlugin(string $root, ?string $targetRouterId = null, ?bool $dryRunO
 
 // The Fix tags button: re-tags every client from what a sync would report for the main router right now. It is a dry
 // run, so no router changes; while every main is down, the first mirror that answers decides, as in a sync.
-function fixCrmTags(string $root): int
+function fixCrmTags(string $root): array
 {
     $lockHandle = @fopen($root . '/data/sync.lock', 'c+');
     if (!$lockHandle) throw new RuntimeException('Cannot open data/sync.lock.');
@@ -2737,14 +2772,15 @@ function drainWebhookQueue(string $root): void
                     try {
                         $counts = $id === '*' ? syncPluginUnlocked($root) : syncSingleServiceUnlocked($root, $id);
                         appendPluginLog($root, sprintf(
-                            '%s [WEBHOOK] %s%sSync complete: %d created, %d updated, %d removed, %d skipped',
+                            '%s [WEBHOOK] %s%sSync complete: %d created, %d updated, %d removed, %d skipped%s',
                             gmdate('c'),
                             !empty($counts['dryRun']) ? '[DRY-RUN] ' : '',
                             $scope,
                             $counts['created'],
                             $counts['updated'],
                             $counts['removed'],
-                            $counts['skipped']
+                            $counts['skipped'],
+                            !empty($counts['crmTagError']) ? '. CRM status tags failed: ' . $counts['crmTagError'] : ''
                         ), $settings);
                     } catch (Throwable $error) {
                         appendPluginLog($root, gmdate('c') . ' [WEBHOOK] ' . $scope . 'Sync failed: ' . $error->getMessage(), $settings);
@@ -2929,7 +2965,9 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
         // Skip tags when no router synced as main (all down, or a push to a mirror) instead of resetting every client.
         if (!empty($settings['enableCrmTags']) && $services && $crmBase && $appKey && $source !== null && $allStatuses) {
             try {
-                $out['crmTagsUpdated'] = writeCrmStatusTags($crmBase, $appKey, $services, $allStatuses, $settings, $clients);
+                $tags = writeCrmStatusTags($crmBase, $appKey, $services, $allStatuses, $settings, $clients);
+                $out['crmTagsUpdated'] = $tags['changed'];
+                if ($tags['failed']) $out['crmTagError'] = crmTagFailureText($tags);
             } catch (Throwable $tagError) {
                 $out['crmTagError'] = $tagError->getMessage();
             }
@@ -3126,7 +3164,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
             $counts['skipped'],
             $counts['crmTagsUpdated'] ?? 0
         );
-        if (!empty($counts['crmTagError'])) $line .= 'CRM status tags failed: ' . $counts['crmTagError'] . "\n";
+        if (!empty($counts['crmTagError'])) $line .= gmdate('c') . ' CRM status tags failed: ' . $counts['crmTagError'] . "\n";
         appendPluginLog($root, $line, $settings);
         echo $line;
         drainWebhookQueue($root);
