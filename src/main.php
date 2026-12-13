@@ -481,6 +481,18 @@ function mainRouter(array $routers): ?array
     return $eligible[0] ?? null;
 }
 
+// A mirror maps CRM plans to groups exactly like the main router, so it carries the main's plan bindings, not its own.
+function withMainBindings(array $routers): array
+{
+    // The configured main, even while it is paused or disabled (a mirror standing in still maps plans the same way).
+    $main = mainRouter($routers) ?? mainRouter(array_map(static function ($r) { return ['enabled' => true, 'paused' => false] + $r; }, $routers));
+    if (!$main) return $routers;
+    foreach ($routers as $i => $r) {
+        if (routerRole($r, $routers) === 'mirror') $routers[$i]['planBindings'] = $main['planBindings'] ?? [];
+    }
+    return $routers;
+}
+
 // Routers a sync uses, main routers first: mirrors run after them so they know whether a main answered.
 function syncRouters(array $routers): array
 {
@@ -928,7 +940,7 @@ function saveRouterList(string $root, array $routers): void
 function routerList(string $root, ?array $global = null): array
 {
     $path = $root . '/data/routers.json';
-    if (is_file($path)) return readJson($path);
+    if (is_file($path)) return withMainBindings(readJson($path));
     $global = $global ?? readJson($root . '/data/config.json');
     $input = trim((string) ($global['routerUrl'] ?? ''));
     if ($input === '' || empty($global['routerUsername']) || empty($global['routerPassword'])) return [];
@@ -2049,10 +2061,8 @@ function mirrorRouter(string $root, array $main, array $router, array &$managedS
         }
         $sourceGroupName = (string) ($source['group'] ?? '');
         $planName = (string) ($managed['plan'] ?? '');
-        $group = $planName !== '' ? resolvePlanGroup($router, $planName) : $sourceGroupName;
-        if ($group === $planName && $sourceGroupName !== '' && !isset(normalizePlanBindings($router['planBindings'] ?? [])[$planName])) {
-            $group = $sourceGroupName;
-        }
+        // Exactly the main router's group for this user (its plan binding, or the suspended group).
+        $group = $sourceGroupName !== '' ? $sourceGroupName : resolvePlanGroup($router, $planName);
         $isDisabled = enabledValue($source['disabled'] ?? false);
         if ($allowedPlans && !in_array($planName !== '' ? $planName : $group, $allowedPlans, true)) {
             $counts['skipped']++;

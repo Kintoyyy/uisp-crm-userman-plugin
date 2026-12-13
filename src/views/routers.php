@@ -91,7 +91,7 @@ $editingAllowedPlans = parseAllowedPlans($editing['allowedPlans'] ?? []);
                                 <input type="hidden" name="id" value="<?= $escape($rid) ?>">
                                 <button class="btn sm primary" name="action" value="push" <?= empty($router['enabled']) || ($router['syncMode'] ?? 'auto') === 'read_only' ? 'disabled' : '' ?>>Push</button>
                             </form>
-                            <a class="btn sm" href="public.php?tab=routers&bindings=<?= rawurlencode($rid) ?>">Bindings</a>
+                            <?php if (routerRole($router, $routers) !== 'mirror'): /* mirrors use the main router's bindings */ ?><a class="btn sm" href="public.php?tab=routers&bindings=<?= rawurlencode($rid) ?>">Bindings</a><?php endif; ?>
                             <a class="btn sm" href="public.php?tab=routers&edit=<?= rawurlencode($rid) ?>">Edit</a>
                             <form class="inline" method="post" action="public.php?tab=routers" onsubmit="return confirm('Remove this router from the plugin? Router-side users will be left unchanged.')">
                                 <input type="hidden" name="csrf" value="<?= $escape($csrf) ?>">
@@ -123,7 +123,7 @@ $editingAllowedPlans = parseAllowedPlans($editing['allowedPlans'] ?? []);
         <div class="card-head">
             <div>
                 <h2 class="card-title">Service Plan Bindings<?= $bindingRouter ? ' — ' . $escape($bindingRouter['name']) : '' ?></h2>
-                <div class="help">Map each CRM service plan to an existing RouterOS User Manager group (defaults to matching the plan name). The plugin never creates or modifies groups.</div>
+                <div class="help">Map each CRM service plan to an existing RouterOS User Manager group (defaults to matching the plan name). The plugin never creates groups on a main router; mirrors use these bindings and copy its groups.</div>
             </div>
             <div class="toolbar-group">
                 <?php if ($bindingError === ''): ?>

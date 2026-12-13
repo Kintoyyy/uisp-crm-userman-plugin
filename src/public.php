@@ -750,6 +750,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif ($index === null) {
             throw new RuntimeException('Router not found.');
         } elseif ($action === 'save-bindings') {
+            if (routerRole($routers[$index], $routers) === 'mirror') throw new RuntimeException('Mirrors use the main router\'s bindings; edit them there.');
             $rawBindings = isset($_POST['bindings']) && is_array($_POST['bindings']) ? $_POST['bindings'] : [];
             $routers[$index]['planBindings'] = normalizePlanBindings($rawBindings);
             saveRouterList($root, $routers);
@@ -1134,6 +1135,9 @@ if ($bindingId !== '') {
     }
     if (!$bindingRouter) {
         $bindingError = 'Router not found.';
+    } elseif (routerRole($bindingRouter, $routers) === 'mirror') {
+        $bindingError = $bindingRouter['name'] . ' is a mirror: it uses the main router\'s bindings. Edit them on ' . ((string) (mainRouter($routers)['name'] ?? '') ?: 'the main router') . '.';
+        $bindingRouter = null;
     } else {
         try {
             $appKey = trim((string) ($runtime['pluginAppKey'] ?? ''));

@@ -108,7 +108,7 @@ $latestIsError = stripos($latestLog, 'failed') !== false || stripos($latestLog, 
                                 <input type="hidden" name="id" value="<?= $escape($rid) ?>">
                                 <button class="btn sm primary" name="action" value="push" <?= empty($router['enabled']) || ($router['syncMode'] ?? 'auto') === 'read_only' ? 'disabled' : '' ?>>Push</button>
                             </form>
-                            <a class="btn sm" href="public.php?tab=routers&bindings=<?= rawurlencode($rid) ?>">Bindings</a>
+                            <?php if (routerRole($router, $routers) !== 'mirror'): /* mirrors use the main router's bindings */ ?><a class="btn sm" href="public.php?tab=routers&bindings=<?= rawurlencode($rid) ?>">Bindings</a><?php endif; ?>
                         </td>
                     </tr>
                 <?php endforeach; ?>
