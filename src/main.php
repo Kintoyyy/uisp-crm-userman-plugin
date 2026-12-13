@@ -160,10 +160,17 @@ function parseBridgeClientName(string $comment): string
     return '';
 }
 
+// Random IDs the plugin generated itself when UISP wiped config.json; they were never a real branch, so they are
+// reclaimable like unbranded users (the next sync re-stamps them with the current branch).
+function isAutoBranchId(string $branch): bool
+{
+    return (bool) preg_match('/^branch-[0-9a-f]{6}$/', $branch);
+}
+
 function otherOwnerBranch(string $comment, array $settings): ?string
 {
     $ownerBranch = parseOwnerBranch($comment);
-    if ($ownerBranch === null || $ownerBranch === '') {
+    if ($ownerBranch === null || $ownerBranch === '' || isAutoBranchId($ownerBranch)) {
         return null;
     }
     $myBranch = normalizeBranchId($settings['branchId'] ?? '');
@@ -180,7 +187,7 @@ function isOwnedByInstance(string $comment, array $settings, bool $allowLegacy =
     if ($ownerBranch === $myBranch) {
         return true;
     }
-    return $allowLegacy && $ownerBranch === '';
+    return $allowLegacy && ($ownerBranch === '' || isAutoBranchId($ownerBranch));
 }
 
 function crmClientDisplayName(array $client): string
@@ -225,11 +232,26 @@ function normalizeLifecycleAction($value, string $fallback): string
     return in_array($v, ['group', 'disable', 'remove', 'keep'], true) ? $v : $fallback;
 }
 
+// UISP owns data/config.json and can rewrite it (its System → Plugins form, plugin uploads), dropping branchId and the
+// webhook token. The plugin's own copy in data/settings.json (never shipped in the ZIP) survives that.
+function rawPluginSettings(string $root): array
+{
+    $configPath = $root . '/data/config.json';
+    $ownPath = $root . '/data/settings.json';
+    $config = is_file($configPath) ? readJson($configPath) : [];
+    if (!is_file($ownPath)) return $config; // first run after upgrade: start from config.json
+    $own = readJson($ownPath);
+    // UISP's form edits these two in config.json, so that file wins for them.
+    foreach (['usernameAttribute', 'passwordAttribute'] as $key) {
+        if (trim((string) ($config[$key] ?? '')) !== '') $own[$key] = $config[$key];
+    }
+    return $own;
+}
+
 function pluginSettings(string $root): array
 {
     $defaults = defaultPluginSettings();
-    $path = $root . '/data/config.json';
-    $raw = is_file($path) ? readJson($path) : [];
+    $raw = rawPluginSettings($root);
     $prefix = array_key_exists('tagPrefix', $raw) ? (string) $raw['tagPrefix'] : $defaults['tagPrefix'];
     $prefix = substr(trim($prefix), 0, 24);
     if ($prefix !== '' && substr($prefix, -1) !== ' ' && substr($prefix, -1) !== ':' && substr($prefix, -1) !== '-') {
@@ -253,7 +275,7 @@ function pluginSettings(string $root): array
     }
     if ($autoUpdates && is_dir($root . '/data')) {
         try {
-            saveJsonFile($path, array_merge($raw, $autoUpdates));
+            saveJsonFile($root . '/data/settings.json', array_merge($raw, $autoUpdates));
         } catch (Throwable $e) {
             // Non-fatal if read-only
         }
@@ -285,10 +307,11 @@ function pluginSettings(string $root): array
 
 function savePluginSettings(string $root, array $updates): array
 {
-    $path = $root . '/data/config.json';
-    $existing = is_file($path) ? readJson($path) : [];
-    $merged = array_merge($existing, $updates);
-    saveJsonFile($path, $merged);
+    $merged = array_merge(rawPluginSettings($root), $updates);
+    saveJsonFile($root . '/data/settings.json', $merged);
+    // Keep UISP's own file in step so its System → Plugins form shows the same attribute names.
+    $configPath = $root . '/data/config.json';
+    saveJsonFile($configPath, array_merge(is_file($configPath) ? readJson($configPath) : [], $merged));
     return pluginSettings($root);
 }
 
@@ -338,6 +361,11 @@ function readPluginLog(string $root, int $limit = 500): array
 
 function requestJson(string $url, string $method, array $headers, ?array $body = null, array $options = []): array
 {
+    // UISP can rotate the plugin app key (ucrm.json is rewritten) while a long sync is running; once seen, use the new key.
+    static $freshAppKey = null;
+    if ($freshAppKey !== null) {
+        $headers = preg_replace('/^X-Auth-App-Key:.*$/i', 'X-Auth-App-Key: ' . $freshAppKey, $headers);
+    }
     $timeout = max(5, min(300, (int) ($options['timeout'] ?? 60)));
     $ch = curl_init($url);
     curl_setopt_array($ch, [
@@ -363,6 +391,14 @@ function requestJson(string $url, string $method, array $headers, ?array $body =
     curl_close($ch);
     if ($raw === false) {
         throw new RuntimeException('Request failed (' . ($error ?: 'network error') . ')');
+    }
+    if ($status === 401 && preg_grep('/^X-Auth-App-Key:/i', $headers)) {
+        $currentKey = trim((string) (readJson(__DIR__ . '/ucrm.json')['pluginAppKey'] ?? ''));
+        if ($currentKey !== '' && !in_array('X-Auth-App-Key: ' . $currentKey, $headers, true)) {
+            $freshAppKey = $currentKey;
+            return requestJson($url, $method, $headers, $body, $options);
+        }
+        throw new RuntimeException($method . ' ' . parse_url($url, PHP_URL_PATH) . ' returned HTTP 401: the CRM rejected the plugin app key in ucrm.json');
     }
     if ($status < 200 || $status >= 300) {
         throw new RuntimeException($method . ' ' . parse_url($url, PHP_URL_PATH) . ' returned HTTP ' . $status);
@@ -412,6 +448,29 @@ function crmList(string $base, string $appKey, string $path, int $timeout = 60):
             return $records;
         }
     }
+}
+
+// The router mirrors copy from: the same pick the sync makes (lowest priority, then name).
+function mainRouter(array $routers): ?array
+{
+    $eligible = array_values(array_filter($routers, static function ($r) {
+        return !empty($r['enabled']) && empty($r['paused']) && ($r['syncMode'] ?? 'auto') !== 'read_only';
+    }));
+    usort($eligible, static function ($a, $b) {
+        return ((int) ($a['priority'] ?? 1) <=> (int) ($b['priority'] ?? 1)) ?: strcmp((string) ($a['name'] ?? ''), (string) ($b['name'] ?? ''));
+    });
+    return $eligible[0] ?? null;
+}
+
+// What the form calls a router's Role, read from the stored priority/syncMode the sync uses:
+// main (syncs from CRM), mirror (copies the main router) or read_only.
+function routerRole(array $router, array $routers): string
+{
+    $mode = (string) ($router['syncMode'] ?? 'auto');
+    if ($mode === 'read_only' || $mode === 'mirror') return $mode;
+    if ($mode === 'crm') return 'main';
+    $main = mainRouter($routers);
+    return !$main || (int) ($router['priority'] ?? 1) <= (int) ($main['priority'] ?? 1) ? 'main' : 'mirror';
 }
 
 function routerProtocol(array $router): string
@@ -543,23 +602,22 @@ function statusPriority(string $status): int
     ][$status] ?? 0;
 }
 
-function writeCrmStatusTags(string $crmBase, string $appKey, array $services, array $serviceStatuses, ?array $settings = null, ?array $clientsCache = null): int
+// Status tag name => CRM tag ID; creates the missing ones unless $create is false.
+function crmStatusTagIds(string $crmBase, string $appKey, array $settings, bool $create = true): array
 {
-    $settings = $settings ?? defaultPluginSettings();
     $timeout = (int) ($settings['httpTimeout'] ?? 60);
-    $defs = pluginTagDefinitions($settings);
     $colors = [];
-    foreach ($defs as $def) {
+    foreach (pluginTagDefinitions($settings) as $def) {
         $colors[$def['name']] = $def['color'];
     }
-    $headers = ['Accept: application/json', 'Content-Type: application/json', 'X-Auth-App-Key: ' . $appKey];
-    $tagRows = crmList($crmBase, $appKey, 'client-tags', $timeout);
     $tagIds = [];
-    foreach ($tagRows as $tag) {
+    foreach (crmList($crmBase, $appKey, 'client-tags', $timeout) as $tag) {
         if (isset($colors[$tag['name'] ?? ''])) {
             $tagIds[(string) $tag['name']] = (string) $tag['id'];
         }
     }
+    if (!$create) return $tagIds;
+    $headers = ['Accept: application/json', 'Content-Type: application/json', 'X-Auth-App-Key: ' . $appKey];
     foreach ($colors as $name => $background) {
         if (!isset($tagIds[$name])) {
             $created = requestJson($crmBase . '/client-tags', 'POST', $headers, [
@@ -571,6 +629,17 @@ function writeCrmStatusTags(string $crmBase, string $appKey, array $services, ar
             $tagIds[$name] = (string) $created['id'];
         }
     }
+    return $tagIds;
+}
+
+function writeCrmStatusTags(string $crmBase, string $appKey, array $services, array $serviceStatuses, ?array $settings = null, ?array $clientsCache = null): int
+{
+    $settings = $settings ?? defaultPluginSettings();
+    $timeout = (int) ($settings['httpTimeout'] ?? 60);
+    $defs = pluginTagDefinitions($settings);
+    $colors = array_column($defs, 'color', 'name');
+    $headers = ['Accept: application/json', 'Content-Type: application/json', 'X-Auth-App-Key: ' . $appKey];
+    $tagIds = crmStatusTagIds($crmBase, $appKey, $settings);
 
     $activeStatusByClient = [];
     $clientsWithServices = [];
@@ -627,33 +696,13 @@ function writeSingleClientStatusTag(string $crmBase, string $appKey, string $cli
     }
     $timeout = (int) ($settings['httpTimeout'] ?? 60);
     $defs = pluginTagDefinitions($settings);
-    $colors = [];
-    foreach ($defs as $def) {
-        $colors[$def['name']] = $def['color'];
-    }
     $headers = ['Accept: application/json', 'Content-Type: application/json', 'X-Auth-App-Key: ' . $appKey];
     $client = requestJson($crmBase . '/clients/' . rawurlencode($clientId), 'GET', $headers, null, ['timeout' => $timeout]);
     if (!is_array($client) || !isset($client['id']) || enabledValue($client['isLead'] ?? false) || enabledValue($client['isArchived'] ?? false)) {
         return 0;
     }
-    $tagRows = crmList($crmBase, $appKey, 'client-tags', $timeout);
-    $tagIds = [];
-    foreach ($tagRows as $tag) {
-        if (isset($colors[$tag['name'] ?? ''])) {
-            $tagIds[(string) $tag['name']] = (string) $tag['id'];
-        }
-    }
-    foreach ($colors as $name => $background) {
-        if (!isset($tagIds[$name])) {
-            $created = requestJson($crmBase . '/client-tags', 'POST', $headers, [
-                'name' => $name, 'colorBackground' => $background, 'colorText' => '#ffffff',
-            ], ['timeout' => $timeout]);
-            if (isset($created['id'])) {
-                $tagIds[$name] = (string) $created['id'];
-            }
-        }
-    }
-    $ownedNames = array_keys($colors);
+    $tagIds = crmStatusTagIds($crmBase, $appKey, $settings);
+    $ownedNames = array_column($defs, 'name');
     $currentOwned = [];
     foreach (($client['tags'] ?? []) as $tag) {
         if (is_array($tag) && in_array((string) ($tag['name'] ?? ''), $ownedNames, true)) {
@@ -2209,10 +2258,14 @@ function syncSingleServiceUnlocked(string $root, string $serviceId, ?bool $dryRu
     $serviceIssues = [];
     $serviceStatus = ($lifecycle === null || $lifecycle === 'remove' || ($status === 2 && $lifecycle === 'keep')) ? 'no_service' : 'synced';
     $routerFailed = false;
+    // Only the main tier (lowest priority number) sets the tag status; backup issues are still recorded as reasons.
+    $primaryPriority = (int) ($eligible[0]['priority'] ?? 1);
 
     foreach ($eligible as $router) {
         $rid = (string) $router['id'];
         $rname = (string) ($router['name'] ?? 'Router');
+        $isPrimary = (int) ($router['priority'] ?? 1) === $primaryPriority;
+        $statusBeforeRouter = $serviceStatus;
         $managed = $managedState[$rid] ?? [];
         $previous = $managed[$serviceId] ?? null;
         $previousName = is_array($previous) ? (string) ($previous['username'] ?? '') : '';
@@ -2371,6 +2424,9 @@ function syncSingleServiceUnlocked(string $root, string $serviceId, ?bool $dryRu
             $routerFailed = true;
             $serviceStatus = 'error';
             $serviceIssues[] = $rname . ': ' . $routerErr->getMessage();
+        } finally {
+            // Runs on every `continue` inside the try too, so backup skips/errors never change the status.
+            if (!$isPrimary) $serviceStatus = $statusBeforeRouter;
         }
     }
 
@@ -2471,6 +2527,70 @@ function syncPlugin(string $root, ?string $targetRouterId = null, ?bool $dryRunO
     }
 }
 
+// Webhooks only enqueue here, so a slow or hung router never holds CRM PHP workers or webhook delivery.
+function queueWebhookSync(string $root, string $serviceId): void
+{
+    if (file_put_contents($root . '/data/webhook-queue.txt', $serviceId . "\n", FILE_APPEND | LOCK_EX) === false) {
+        throw new RuntimeException('Could not write the webhook sync queue');
+    }
+}
+
+function takeWebhookQueue(string $root): array
+{
+    $handle = @fopen($root . '/data/webhook-queue.txt', 'c+');
+    if (!$handle) return [];
+    flock($handle, LOCK_EX);
+    $ids = array_values(array_unique(array_filter(array_map('trim', explode("\n", (string) stream_get_contents($handle))))));
+    ftruncate($handle, 0);
+    flock($handle, LOCK_UN);
+    fclose($handle);
+    return $ids;
+}
+
+// At most one process drains; others return at once. Items queued while a manual sync holds the lock wait for the next webhook or scheduled run.
+function drainWebhookQueue(string $root): void
+{
+    $queuePath = $root . '/data/webhook-queue.txt';
+    do {
+        $lockHandle = @fopen($root . '/data/sync.lock', 'c+');
+        if (!$lockHandle) return;
+        if (!flock($lockHandle, LOCK_EX | LOCK_NB)) {
+            fclose($lockHandle);
+            return;
+        }
+        try {
+            while ($ids = takeWebhookQueue($root)) {
+                $settings = pluginSettings($root);
+                // A burst (e.g. a billing run suspending many services) is cheaper as one full sync than N single syncs.
+                $jobs = (in_array('*', $ids, true) || count($ids) > 20) ? ['*'] : $ids;
+                foreach ($jobs as $id) {
+                    $scope = $id === '*' ? '' : 'svc#' . $id . ' ';
+                    try {
+                        $counts = $id === '*' ? syncPluginUnlocked($root) : syncSingleServiceUnlocked($root, $id);
+                        appendPluginLog($root, sprintf(
+                            '%s [WEBHOOK] %s%sSync complete: %d created, %d updated, %d removed, %d skipped',
+                            gmdate('c'),
+                            !empty($counts['dryRun']) ? '[DRY-RUN] ' : '',
+                            $scope,
+                            $counts['created'],
+                            $counts['updated'],
+                            $counts['removed'],
+                            $counts['skipped']
+                        ), $settings);
+                    } catch (Throwable $error) {
+                        appendPluginLog($root, gmdate('c') . ' [WEBHOOK] ' . $scope . 'Sync failed: ' . $error->getMessage(), $settings);
+                    }
+                }
+            }
+        } finally {
+            flock($lockHandle, LOCK_UN);
+            fclose($lockHandle);
+        }
+        // Re-check: something may have been queued after the last take but before the unlock.
+        clearstatcache(true, $queuePath);
+    } while (@filesize($queuePath) > 0);
+}
+
 function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool $dryRunOverride = null): array
 {
     $settings = pluginSettings($root);
@@ -2508,11 +2628,22 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
     $crmCache = null;
     $crmBase = '';
     $appKey = '';
-    $failed = false;
+    // CRM tags follow the main tier (lowest priority number); backup RADIUS results never mark a client as an error.
+    $primaryPriority = (int) ($main['priority'] ?? 1);
+    foreach ($routers as $r) {
+        if (!empty($r['enabled']) && empty($r['paused']) && ($r['syncMode'] ?? 'auto') !== 'read_only') {
+            $primaryPriority = min($primaryPriority, (int) ($r['priority'] ?? 1));
+        }
+    }
+    $primaryRan = false;
+    $primaryFailed = false;
+    $seenServices = [];
     $routerErrors = [];
     $diagByService = [];
     foreach ($eligible as $router) {
         $id = (string) $router['id'];
+        $isPrimary = (int) ($router['priority'] ?? 1) === $primaryPriority;
+        $primaryRan = $primaryRan || $isPrimary;
         try {
             $shouldMirror = !$forceDirect && $router !== $main &&
                 (($router['syncMode'] ?? 'auto') === 'mirror' ||
@@ -2547,6 +2678,8 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
             }
             foreach ($counts as $key => $value) if (isset($out[$key])) $out[$key] += (int) $value;
             foreach ($routerStatuses as $serviceId => $tag) {
+                $seenServices[$serviceId] = true;
+                if (!$isPrimary) continue;
                 if (!isset($allStatuses[$serviceId]) || statusPriority($tag) > statusPriority($allStatuses[$serviceId])) $allStatuses[$serviceId] = $tag;
             }
             foreach (($result['plan'] ?? []) as $act) {
@@ -2587,7 +2720,7 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
                 $router['lastChecked'] = gmdate('c');
             }
         } catch (Throwable $error) {
-            $failed = true;
+            if ($isPrimary) $primaryFailed = true;
             $routerErrors[] = (string) $router['name'] . ': ' . $error->getMessage();
             $statusLine = 'error — ' . $error->getMessage();
             $out['routerResults'][$router['name']] = $statusLine;
@@ -2611,6 +2744,8 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
     }
     if (!$dryRun) {
         saveRouterList($root, $routers);
+        // Only a main-router failure marks services as errors; backups that failed are still listed in diagnostics.
+        if (!$forceDirect && $primaryFailed) foreach (array_keys($seenServices) as $serviceId) $allStatuses[$serviceId] = 'error';
         if ($services) {
             $clientIdBySvc = [];
             foreach ($services as $sRow) {
@@ -2620,6 +2755,8 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
             }
             foreach ($diagByService as $dsid => &$dEntry) {
                 $dEntry['clientId'] = $clientIdBySvc[$dsid] ?? '';
+                // Per-service syncs read this status back for the client tag, so it must follow the main tier too.
+                $dEntry['status'] = $allStatuses[$dsid] ?? $dEntry['status'];
             }
             unset($dEntry);
         }
@@ -2627,8 +2764,8 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
             'globalError' => implode(' | ', $routerErrors),
             'services' => $diagByService,
         ]);
-        if (!$forceDirect && $failed) foreach ($allStatuses as $serviceId => $_) $allStatuses[$serviceId] = 'error';
-        if (!empty($settings['enableCrmTags']) && $services && $crmBase && $appKey) {
+        // Skip tags when no main-tier router ran (e.g. a push to a backup) or nothing usable came back, instead of resetting every client.
+        if (!empty($settings['enableCrmTags']) && $services && $crmBase && $appKey && $primaryRan && $allStatuses) {
             try {
                 $out['crmTagsUpdated'] = writeCrmStatusTags($crmBase, $appKey, $services, $allStatuses, $settings, $clients);
             } catch (Throwable $tagError) {
@@ -2637,6 +2774,156 @@ function syncPluginUnlocked(string $root, ?string $targetRouterId = null, ?bool 
         }
     }
     return $out;
+}
+
+// Settings → Doctor. Each row: label, status (ok|warn|error|info), detail, and optional fix (handled by public.php doctor-fix).
+function runDoctor(string $root, array $settings, array $runtime, array $routers): array
+{
+    $rows = [];
+    $add = static function (string $label, string $status, string $detail, string $fix = '') use (&$rows): void {
+        $rows[] = ['label' => $label, 'status' => $status, 'detail' => $detail, 'fix' => $fix];
+    };
+
+    is_writable($root . '/data')
+        ? $add('Data folder', 'ok', 'data/ is writable.')
+        : $add('Data folder', 'error', 'The plugin cannot write to data/, so syncs cannot save their state. Fix the plugin folder permissions on the UISP server.');
+
+    is_file($root . '/data/settings.json')
+        ? $add('Settings file', 'ok', 'Settings are kept in data/settings.json, so UISP rewriting config.json cannot reset them.')
+        : $add('Settings file', 'warn', 'Settings only exist in data/config.json, which UISP can rewrite (that is how a branch ID gets lost).', 'settings-file');
+
+    isAutoBranchId((string) $settings['branchId'])
+        ? $add('Branch ID', 'warn', '"' . $settings['branchId'] . '" was generated automatically. Enter your real branch ID in the form below and save.')
+        : $add('Branch ID', 'ok', 'Router users are stamped ' . pluginOwnerTag($settings) . '.');
+
+    // --- Sanity checks: configuration that connects fine but still makes syncs skip or fail. ---
+    $userAttr = (string) $settings['usernameAttribute'];
+    $passAttr = (string) $settings['passwordAttribute'];
+    $fold = static function (string $key): string { return strtolower((string) preg_replace('/[^a-z0-9]/i', '', $key)); };
+    if ($fold($userAttr) === $fold($passAttr)) {
+        $add('Attribute names', 'error', 'The PPPoE username and password use the same CRM attribute ("' . $userAttr . '"). Set two different attributes in the form below.');
+    }
+    $routerKeys = [];
+    foreach ($routers as $r) {
+        if (empty($r['enabled'])) continue;
+        $key = strtolower(trim((string) ($r['host'] ?? ''))) . ':' . (int) ($r['port'] ?? routerDefaultPort(routerProtocol($r)));
+        if (isset($routerKeys[$key])) {
+            $add('Duplicate router', 'warn', '"' . ($r['name'] ?? 'Router') . '" and "' . $routerKeys[$key] . '" both point to ' . $key . ', so that router gets every change twice. Disable or delete one in the Routers tab.');
+        } else {
+            $routerKeys[$key] = (string) ($r['name'] ?? 'Router');
+        }
+    }
+    $diagnostics = loadSyncDiagnostics($root);
+    $issueCount = count($diagnostics['services']);
+    if ($diagnostics['globalError'] !== '') {
+        $add('Last sync', 'warn', 'Router errors: ' . $diagnostics['globalError']);
+    } elseif ($issueCount > 0) {
+        $add('Last sync', 'warn', $issueCount . ' service(s) had problems in the last sync. The Overview tab lists each one and why.');
+    } else {
+        $add('Last sync', 'ok', 'No service problems recorded.');
+    }
+
+    $planNames = null; // CRM plans that need a User Manager group; stays null if the CRM can't be read
+    $appKey = trim((string) ($runtime['pluginAppKey'] ?? ''));
+    $crmBase = crmApiBase($runtime);
+    if ($appKey === '' || $crmBase === '') {
+        $add('CRM API', 'error', 'ucrm.json has no CRM URL or plugin app key. Try disabling and re-enabling the plugin in System → Plugins.');
+    } else {
+        try {
+            $tagIds = crmStatusTagIds($crmBase, $appKey, ['httpTimeout' => 10] + $settings, false);
+            $add('CRM API', 'ok', 'The CRM accepts the plugin app key.');
+            $missing = count(pluginTagDefinitions($settings)) - count($tagIds);
+            if (empty($settings['enableCrmTags'])) {
+                $add('CRM status tags', 'info', 'Status tagging is turned off.');
+            } elseif ($missing > 0) {
+                $add('CRM status tags', 'warn', $missing . ' status tag(s) do not exist in the CRM yet. Creating them also proves the app key can write.', 'crm-tags');
+            } else {
+                $add('CRM status tags', 'ok', 'All status tags exist in the CRM.');
+            }
+
+            // Same matching as the sync: attribute key or name, exact or folded, service attributes only.
+            $attrKeys = [];
+            foreach (crmList($crmBase, $appKey, 'custom-attributes', 10) as $attr) {
+                $type = strtolower((string) ($attr['attributeType'] ?? ''));
+                if ($type !== '' && $type !== 'service') continue;
+                foreach ([(string) ($attr['key'] ?? ''), (string) ($attr['name'] ?? '')] as $k) {
+                    $attrKeys[$k] = true;
+                    $attrKeys[$fold($k)] = true;
+                }
+            }
+            $missingAttrs = array_values(array_filter([$userAttr, $passAttr], static function ($k) use ($attrKeys, $fold) {
+                return !isset($attrKeys[$k]) && !isset($attrKeys[$fold($k)]);
+            }));
+            $missingAttrs
+                ? $add('CRM attributes', 'error', 'The CRM has no service attribute "' . implode('" or "', $missingAttrs) . '", so every service looks like it has no PPPoE login. Create it in System → Other → Custom attributes, or correct the name in the form below.')
+                : $add('CRM attributes', 'ok', 'Service attributes "' . $userAttr . '" and "' . $passAttr . '" exist.');
+
+            $planNames = [];
+            foreach (crmList($crmBase, $appKey, 'service-plans', 10) as $plan) {
+                $planName = trim((string) ($plan['name'] ?? ''));
+                if ($planName !== '' && strtolower((string) ($plan['servicePlanType'] ?? 'internet')) !== 'general' && empty($plan['archived'])) {
+                    $planNames[] = $planName;
+                }
+            }
+        } catch (Throwable $e) {
+            $add('CRM API', 'error', $e->getMessage() . (strpos($e->getMessage(), '401') !== false ? '. Try disabling and re-enabling the plugin in System → Plugins, then run the Doctor again.' : ''));
+        }
+    }
+
+    $queued = count(array_filter(explode("\n", (string) @file_get_contents($root . '/data/webhook-queue.txt'))));
+    $lock = @fopen($root . '/data/sync.lock', 'c+');
+    $syncRunning = $lock && !flock($lock, LOCK_EX | LOCK_NB);
+    if ($lock) {
+        if (!$syncRunning) flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+    if ($queued === 0) {
+        $add('Webhook queue', 'ok', 'No webhook syncs waiting.' . ($syncRunning ? ' A sync is running now.' : ''));
+    } elseif ($syncRunning) {
+        $add('Webhook queue', 'info', $queued . ' service(s) queued; the sync running now will process them.');
+    } else {
+        $add('Webhook queue', 'warn', $queued . ' service(s) from webhooks are waiting and nothing is processing them.', 'webhook-queue');
+    }
+    function_exists('fastcgi_finish_request')
+        ? $add('Webhook isolation', 'ok', 'Webhooks are answered before syncing, so slow routers never hold up the CRM.')
+        : $add('Webhook isolation', 'warn', 'PHP here cannot finish a request early, so CRM webhook delivery waits for each sync.');
+
+    $active = array_filter($routers, static function ($r) {
+        return !empty($r['enabled']) && empty($r['paused']) && ($r['syncMode'] ?? 'auto') !== 'read_only';
+    });
+    if (!$active) $add('Routers', 'error', 'No enabled, unpaused router can sync. Add or resume one in the Routers tab.');
+    $usesSuspendGroup = in_array('group', [$settings['suspendedAction'], $settings['pausedAction'], $settings['endedAction']], true);
+    foreach ($routers as $r) {
+        $name = (string) ($r['name'] ?? 'Router');
+        if (empty($r['enabled']) || !empty($r['paused'])) {
+            $add('Router: ' . $name, 'info', 'Disabled or paused, so it is skipped.');
+            continue;
+        }
+        $role = str_replace('_', '-', routerRole($r, $routers));
+        $started = microtime(true);
+        try {
+            $groups = array_column(routerCall($r, 'GET', 'user-manager/user/group', null, 5), 'name');
+            $add('Router: ' . $name . ' (' . $role . ')', 'ok', sprintf('User Manager answered in %.1fs.', microtime(true) - $started));
+            if ($planNames !== null && $role !== 'read-only') {
+                // Groups each plan maps to on this router (bindings and plan allowlist applied), plus the suspend group if used.
+                $allowed = parseAllowedPlans($r['allowedPlans'] ?? []);
+                $needed = [];
+                foreach ($planNames as $planName) {
+                    if (!$allowed || in_array($planName, $allowed, true)) $needed[] = resolvePlanGroup($r, $planName);
+                }
+                if ($usesSuspendGroup) $needed[] = (string) $settings['suspendedGroup'];
+                $missingGroups = array_values(array_diff(array_unique(array_filter($needed)), $groups));
+                $missingGroups
+                    ? $add('Groups on ' . $name, $role === 'main' ? 'error' : 'warn', count($missingGroups) . ' User Manager group(s) missing: ' . implode(', ', array_slice($missingGroups, 0, 8)) . (count($missingGroups) > 8 ? ', …' : '') . '. Services on those plans are skipped here. Create the groups on the router or map the plans in Routers → Bindings.')
+                    : $add('Groups on ' . $name, 'ok', 'Every active CRM plan has its User Manager group.');
+            }
+        } catch (Throwable $e) {
+            $add('Router: ' . $name . ' (' . $role . ')', $role === 'main' ? 'error' : 'warn', $e->getMessage() . ($role === 'main'
+                ? '. Until this works, its services are tagged UM: error.'
+                : '. CRM tags are not affected; only this router misses updates.'));
+        }
+    }
+    return $rows;
 }
 
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
@@ -2660,6 +2947,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
         if (!empty($counts['crmTagError'])) $line .= 'CRM status tags failed: ' . $counts['crmTagError'] . "\n";
         appendPluginLog($root, $line, $settings);
         echo $line;
+        drainWebhookQueue($root);
     } catch (Throwable $error) {
         $line = gmdate('c') . ' Sync failed: ' . $error->getMessage() . "\n";
         appendPluginLog($root, $line);

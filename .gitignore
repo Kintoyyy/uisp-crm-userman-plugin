@@ -3,6 +3,8 @@ src/ucrm.json
 src/data/routers.json
 src/data/plugin.log
 src/data/sync.lock
+src/data/webhook-queue.txt
+src/data/settings.json
 src/data/overrides.json
 src/data/diagnostics.json
 *.tmp

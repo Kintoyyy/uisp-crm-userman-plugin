@@ -25,7 +25,7 @@ The UISP plugin **Settings** form contains the CRM username and password attribu
 - **Logs** — Searchable, level-filtered viewer for `data/plugin.log` with download and clear actions.
 - **Settings** — In-app global settings for CRM attribute keys, CRM status tagging (enable/disable, custom tag prefix, and tag colors with live preview), global **Dry-Run Mode**, suspended-service disabling toggle, HTTP timeout, and max retained log lines.
 
-With **Auto by priority**, the enabled router with the lowest priority number is the main router and syncs from CRM. Routers with higher numbers mirror the main router; when the main router is unavailable, enabled backups fall back to CRM sync. The exact plan groups must already exist on each router. Same-priority routers sync from CRM independently. **Always sync from CRM**, **Mirror the main router**, and **Read-only** are also available per router. Read-only routers are skipped by scheduled sync and cannot receive manual pushes.
+Each router has one **Role**. A **Main** router syncs from CRM. A **Mirror** gets exactly the accounts on the main router; when the main router is unavailable, mirrors fall back to syncing from CRM. CRM status tags follow the main router only, so a mirror that fails never marks a client as an error. The exact plan groups must already exist on each router. **Read-only** routers are skipped by scheduled sync and cannot receive manual pushes.
 
 User Manager mirroring requires the main router's API account to have the RouterOS `sensitive` policy so the plugin can read managed passwords. Keep that account limited to the RouterOS permissions needed for this plugin.
 

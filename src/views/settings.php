@@ -1,12 +1,93 @@
 <?php
 // SPDX-License-Identifier: GPL-2.0-only
 $tagDefs = pluginTagDefinitions($settings);
+// Origin UISP uses for plugin/widget iframes; compared in the browser with the address actually in use.
+$urlParts = parse_url((string) ($runtime['pluginPublicUrl'] ?? $runtime['ucrmPublicUrl'] ?? ''));
+$expectedOrigin = '';
+if (isset($urlParts['scheme'], $urlParts['host'])) {
+    $urlScheme = strtolower($urlParts['scheme']);
+    $urlPort = $urlParts['port'] ?? null;
+    $defaultPort = ($urlScheme === 'https' && $urlPort === 443) || ($urlScheme === 'http' && $urlPort === 80);
+    $expectedOrigin = $urlScheme . '://' . strtolower($urlParts['host']) . ($urlPort && !$defaultPort ? ':' . $urlPort : '');
+}
+$doctorPill = ['ok' => ['success', 'OK'], 'warn' => ['warn', 'Warning'], 'error' => ['danger', 'Problem'], 'info' => ['neutral', 'Info']];
 ?>
 <div class="card">
     <div class="card-head">
         <div>
+            <h2 class="card-title">Doctor</h2>
+            <div class="help">Checks what commonly breaks syncing and fixes what the plugin can fix by itself. It contacts every router, so it can take a few seconds.</div>
+        </div>
+        <a class="btn sm primary" href="public.php?tab=settings&doctor=1">Run Doctor</a>
+    </div>
+    <?php if ($doctorResults !== null): ?>
+        <?php $doctorProblems = count(array_filter($doctorResults, static function ($r) { return in_array($r['status'], ['warn', 'error'], true); })); ?>
+        <div class="help" id="doctor-summary" data-problems="<?= $doctorProblems ?>" style="margin-bottom:10px;">
+            <?= $doctorProblems ? $doctorProblems . ' check(s) need attention.' : 'Everything checked looks healthy.' ?>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>Check</th><th>Status</th><th>Details</th><th></th></tr></thead>
+                <tbody>
+                <?php foreach ($doctorResults as $row): [$pillClass, $pillText] = $doctorPill[$row['status']] ?? $doctorPill['info']; ?>
+                    <tr>
+                        <td><strong><?= $escape($row['label']) ?></strong></td>
+                        <td><span class="pill <?= $pillClass ?>"><?= $pillText ?></span></td>
+                        <td><?= $escape($row['detail']) ?></td>
+                        <td class="actions">
+                            <?php if ($row['fix'] !== ''): ?>
+                                <form method="post" action="public.php?tab=settings&doctor=1" style="margin:0;">
+                                    <input type="hidden" name="csrf" value="<?= $escape($csrf) ?>">
+                                    <input type="hidden" name="fix" value="<?= $escape($row['fix']) ?>">
+                                    <button class="btn sm primary" name="action" value="doctor-fix">Fix</button>
+                                </form>
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+                    <tr id="doctor-widget-origin" data-expected="<?= $escape($expectedOrigin) ?>">
+                        <td><strong>Widget address</strong></td>
+                        <td><span class="pill neutral">Checking</span></td>
+                        <td>Comparing UISP's plugin address with the one in your browser…</td>
+                        <td></td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        <script>
+        (function () {
+            var row = document.getElementById('doctor-widget-origin');
+            var expected = row.getAttribute('data-expected');
+            var pill = row.cells[1].firstElementChild;
+            var detail = row.cells[2];
+            if (!expected) {
+                pill.textContent = 'Info';
+                detail.textContent = 'ucrm.json has no public plugin URL to compare.';
+                return;
+            }
+            var ok = expected === window.location.origin;
+            pill.className = 'pill ' + (ok ? 'success' : 'danger');
+            pill.textContent = ok ? 'OK' : 'Problem';
+            detail.textContent = ok
+                ? 'UISP builds plugin and widget addresses with ' + expected + ', the same address you are using.'
+                : 'UISP builds plugin and widget addresses with ' + expected + ', but you are using ' + window.location.origin
+                    + '. The CRM refuses to show a frame from another address, so widgets show "This content is blocked".'
+                    + ' In UISP, set the server domain name and HTTPS in System → Settings to match the address you use.';
+            if (!ok) {
+                var summary = document.getElementById('doctor-summary');
+                var n = parseInt(summary.getAttribute('data-problems'), 10) + 1;
+                summary.textContent = n + ' check(s) need attention.';
+            }
+        })();
+        </script>
+    <?php endif; ?>
+</div>
+
+<div class="card">
+    <div class="card-head">
+        <div>
             <h2 class="card-title">Global Plugin Settings</h2>
-            <div class="help">Stored in <code>data/config.json</code>. Username and password attributes stay synchronized with UISP's System → Plugins settings form.</div>
+            <div class="help">Stored in <code>data/settings.json</code>, which UISP never overwrites. Username and password attributes stay synchronized with UISP's System → Plugins settings form.</div>
         </div>
     </div>
 

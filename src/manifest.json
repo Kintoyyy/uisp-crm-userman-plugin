@@ -5,7 +5,7 @@
     "displayName": "UISP User Manager Sync",
     "description": "Sync PPPoE users from UISP CRM to MikroTik User Manager across multiple routers.",
     "url": "https://github.com/Kintoyyy/uisp-crm-userman-plugin",
-    "version": "2.3.1",
+    "version": "2.3.6",
     "unmsVersionCompliancy": {
       "min": "1.0.0",
       "max": null

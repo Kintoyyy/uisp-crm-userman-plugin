@@ -60,7 +60,7 @@ $latestIsError = stripos($latestLog, 'failed') !== false || stripos($latestLog, 
             <thead>
                 <tr>
                     <th>Router</th>
-                    <th>Mode &amp; Priority</th>
+                    <th>Role</th>
                     <th>Tracked Users</th>
                     <th>Last Status</th>
                     <th>Quick Actions</th>
@@ -84,8 +84,7 @@ $latestIsError = stripos($latestLog, 'failed') !== false || stripos($latestLog, 
                             <?php if (!empty($router['notes'])): ?><div class="muted"><?= $escape($router['notes']) ?></div><?php endif; ?>
                         </td>
                         <td>
-                            <span class="pill neutral">P<?= (int) ($router['priority'] ?? 1) ?></span>
-                            <?= $escape($modeLabels[$router['syncMode'] ?? 'auto'] ?? ($router['syncMode'] ?? 'auto')) ?>
+                            <?= $roleLabel($router) ?>
                         </td>
                         <td>
                             <a href="public.php?tab=users&router=<?= rawurlencode($rid) ?>" class="btn sm"><?= $trackedCount ?> users</a>

@@ -6,6 +6,10 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/main.php';
 
+// no-transform stops Cloudflare injecting its analytics beacon (blocked by the CRM's CSP) or rewriting our inline JS;
+// no-store keeps pages that show PPPoE passwords and CSRF tokens out of caches.
+header('Cache-Control: no-store, no-transform');
+
 $root = __DIR__;
 $runtime = readJson($root . '/ucrm.json');
 
@@ -45,38 +49,22 @@ if (!empty($_GET['webhook'])) {
         echo jsonEncode(['status' => 'ignored', 'event' => $eventName]);
         exit;
     }
+    $entityServiceId = (string) ($payload['entityId'] ?? $payload['extraData']['entity']['id'] ?? $payload['entity']['id'] ?? '');
     try {
-        $entityServiceId = (string) ($payload['entityId'] ?? $payload['extraData']['entity']['id'] ?? $payload['entity']['id'] ?? '');
-        if ($entityServiceId !== '' && ctype_digit($entityServiceId)) {
-            $counts = syncSingleService($root, $entityServiceId);
-            $scopeLabel = 'svc#' . $entityServiceId . ' ';
-        } else {
-            $counts = syncPlugin($root);
-            $scopeLabel = '';
-        }
-        $modePrefix = !empty($counts['dryRun']) ? '[DRY-RUN] ' : '';
-        $summary = sprintf(
-            '[WEBHOOK %s] %s%sSync complete: %d created, %d updated, %d removed, %d skipped',
-            $eventName,
-            $modePrefix,
-            $scopeLabel,
-            $counts['created'],
-            $counts['updated'],
-            $counts['removed'],
-            $counts['skipped']
-        );
-        appendPluginLog($root, gmdate('c') . ' ' . $summary, $settings);
-        echo jsonEncode(['status' => 'ok', 'event' => $eventName, 'counts' => [
-            'created' => $counts['created'],
-            'updated' => $counts['updated'],
-            'removed' => $counts['removed'],
-            'skipped' => $counts['skipped'],
-        ]]);
+        queueWebhookSync($root, $entityServiceId !== '' && ctype_digit($entityServiceId) ? $entityServiceId : '*');
     } catch (Throwable $err) {
-        appendPluginLog($root, gmdate('c') . ' [WEBHOOK ' . $eventName . '] Sync failed: ' . $err->getMessage(), $settings);
+        appendPluginLog($root, gmdate('c') . ' [WEBHOOK ' . $eventName . '] Queue failed: ' . $err->getMessage(), $settings);
         http_response_code(500);
         echo jsonEncode(['status' => 'error', 'message' => $err->getMessage()]);
+        exit;
     }
+    echo jsonEncode(['status' => 'queued', 'event' => $eventName]);
+    // Answer the CRM now; router work runs after the response is sent.
+    ignore_user_abort(true);
+    if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
+    // No time limit: being killed mid-sync could leave created users untracked. Only one drainer ever runs.
+    @set_time_limit(0);
+    drainWebhookQueue($root);
     exit;
 }
 
@@ -175,6 +163,8 @@ if (!$isClientWidget && !$canManagePlugins) {
 session_start();
 if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(32));
 $csrf = (string) $_SESSION['csrf'];
+// Release the session file lock so a slow router call doesn't block this user's other plugin pages and widgets.
+session_write_close();
 
 $escape = static function ($value): string {
     return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -561,6 +551,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
+        if ($action === 'doctor-fix') {
+            $tab = 'settings';
+            $fix = (string) ($_POST['fix'] ?? '');
+            if ($fix === 'settings-file') {
+                $settings = savePluginSettings($root, []);
+                $msg = 'Settings saved to data/settings.json.';
+            } elseif ($fix === 'crm-tags') {
+                $appKey = trim((string) ($runtime['pluginAppKey'] ?? ''));
+                $crmBase = crmApiBase($runtime);
+                $before = count(crmStatusTagIds($crmBase, $appKey, $settings, false));
+                $msg = 'CRM status tags ready (' . (count(crmStatusTagIds($crmBase, $appKey, $settings)) - $before) . ' created).';
+            } elseif ($fix === 'webhook-queue') {
+                @set_time_limit(0);
+                drainWebhookQueue($root);
+                $msg = 'Queued webhook syncs processed. See Logs for each result.';
+            } else {
+                throw new RuntimeException('Unknown Doctor fix.');
+            }
+            appendPluginLog($root, gmdate('c') . ' [DOCTOR] ' . $msg, $settings);
+            header('Location: public.php?tab=settings&doctor=1&notice=' . rawurlencode($msg));
+            exit;
+        }
+
         if ($action === 'save-settings') {
             $tab = 'settings';
             $branchId = normalizeBranchId($_POST['branchId'] ?? '');
@@ -706,8 +719,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'verifyTls' => routerProtocolUsesTls($protocol) ? isset($_POST['verifyTls']) : false,
                 'enabled' => isset($_POST['enabled']),
                 'paused' => $existing['paused'] ?? false,
-                'priority' => max(1, min(99, (int) ($_POST['priority'] ?? 1))),
-                'syncMode' => in_array($_POST['syncMode'] ?? 'auto', ['auto', 'crm', 'mirror', 'read_only'], true) ? (string) $_POST['syncMode'] : 'auto',
+                // The form has one Role choice; it is stored as the priority + syncMode pair the sync already uses.
+                'priority' => ($_POST['routerRole'] ?? 'main') === 'mirror' ? 2 : 1,
+                'syncMode' => ['main' => 'crm', 'mirror' => 'mirror', 'read_only' => 'read_only'][(string) ($_POST['routerRole'] ?? 'main')] ?? 'crm',
                 'syncAdd' => isset($_POST['syncAdd']),
                 'syncUpdate' => isset($_POST['syncUpdate']),
                 'syncRemove' => isset($_POST['syncRemove']),
@@ -801,7 +815,9 @@ if ($isClientWidget) {
                 if ($appKey === '' || $crmBase === '') {
                     throw new RuntimeException('CRM API configuration is missing.');
                 }
-                $timeout = (int) $settings['httpTimeout'];
+                // The widget must answer well inside the CRM gateway timeout, or the CRM serves an unframeable error page ("This content is blocked").
+                $timeout = min(10, (int) $settings['httpTimeout']);
+                $liveCheckDeadline = (float) ($_SERVER['REQUEST_TIME_FLOAT'] ?? microtime(true)) + 15;
                 $headers = ['Accept: application/json', 'X-Auth-App-Key: ' . $appKey];
                 if ($widgetMode === 'service') {
                     $single = requestJson(
@@ -839,6 +855,8 @@ if ($isClientWidget) {
                 $passKeyFolded = strtolower((string) preg_replace('/[^a-z0-9]/i', '', $passKey));
                 $overrides = loadServiceOverrides($root);
                 $groupExistsCache = [];
+                // One failed call marks the router down for this page load, so a dead router costs one timeout, not one per service.
+                $unreachableRouters = [];
                 $widgetDiagReasons = [];
                 if ($syncDiagnostics['globalError'] !== '') {
                     $widgetDiagReasons[] = 'Last sync router error: ' . $syncDiagnostics['globalError'];
@@ -900,11 +918,14 @@ if ($isClientWidget) {
                         if ($resolvedGroup !== '' && empty($r['paused']) && in_array($lifecycle, ['active', 'group', 'disable', 'keep'], true)) {
                             $gk = $rid . '|' . $resolvedGroup;
                             if (!array_key_exists($gk, $groupExistsCache)) {
-                                try {
-                                    $gRows = routerCall($r, 'GET', 'user-manager/user/group', ['name' => $resolvedGroup], min(6, $timeout));
-                                    $groupExistsCache[$gk] = !empty($gRows);
-                                } catch (Throwable $ge) {
-                                    $groupExistsCache[$gk] = null;
+                                $groupExistsCache[$gk] = null;
+                                if (empty($unreachableRouters[$rid]) && microtime(true) < $liveCheckDeadline) {
+                                    try {
+                                        $gRows = routerCall($r, 'GET', 'user-manager/user/group', ['name' => $resolvedGroup], min(6, $timeout));
+                                        $groupExistsCache[$gk] = !empty($gRows);
+                                    } catch (Throwable $ge) {
+                                        $unreachableRouters[$rid] = true;
+                                    }
                                 }
                             }
                             if ($groupExistsCache[$gk] === false) {
@@ -972,7 +993,7 @@ if ($isClientWidget) {
                         $sessionDown = '';
                         $sessionUp = '';
                         $lookupUser = $trackedUsername !== '' ? $trackedUsername : $uname;
-                        if ($lookupUser !== '' && empty($r['paused'])) {
+                        if ($lookupUser !== '' && empty($r['paused']) && empty($unreachableRouters[$rid]) && microtime(true) < $liveCheckDeadline) {
                             try {
                                 $activeRows = routerCall(
                                     $r,
@@ -995,6 +1016,7 @@ if ($isClientWidget) {
                                 }
                             } catch (Throwable $sessErr) {
                                 $sessionChecked = false;
+                                $unreachableRouters[$rid] = true;
                             }
                         }
                         $routerStatuses[] = [
@@ -1074,6 +1096,8 @@ if ($isClientWidget) {
 }
 
 // --- View-specific data preparation ---
+// Doctor runs only on request: it contacts every router, which can take a few seconds each.
+$doctorResults = ($tab === 'settings' && !empty($_GET['doctor'])) ? runDoctor($root, $settings, $runtime, $routers) : null;
 $selectedId = trim((string) ($_GET['edit'] ?? ''));
 $isNewRouter = !empty($_GET['new']);
 $editing = null;
@@ -1210,12 +1234,15 @@ $statusBadge = static function (string $status) use ($escape): string {
     return '<span class="pill success">' . $escape($status) . '</span>';
 };
 
-$modeLabels = [
-    'auto' => 'Auto by priority',
-    'crm' => 'Always CRM',
-    'mirror' => 'Mirror main',
-    'read_only' => 'Read-only',
-];
+$mainRouterName = (string) (mainRouter($routers)['name'] ?? '');
+$roleLabel = static function (array $router) use ($routers, $mainRouterName, $escape): string {
+    $role = routerRole($router, $routers);
+    if ($role === 'mirror') {
+        $of = $mainRouterName !== '' && $mainRouterName !== (string) ($router['name'] ?? '') ? $mainRouterName : 'the main router';
+        return '<span class="pill info">Mirror</span> <span class="muted">of ' . $escape($of) . '</span>';
+    }
+    return $role === 'read_only' ? '<span class="pill neutral">Read-only</span>' : '<span class="pill success">Main</span> <span class="muted">syncs from CRM</span>';
+};
 
 ?><!doctype html>
 <html lang="en">

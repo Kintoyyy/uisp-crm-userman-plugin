@@ -39,7 +39,7 @@ $editingAllowedPlans = parseAllowedPlans($editing['allowedPlans'] ?? []);
                     $rid = (string) ($router['id'] ?? '');
                     $rProto = routerProtocol($router);
                     $allowedPlans = parseAllowedPlans($router['allowedPlans'] ?? []);
-                    $searchText = strtolower(trim(($router['name'] ?? '') . ' ' . ($router['host'] ?? '') . ' ' . ($router['notes'] ?? '') . ' ' . ($router['syncMode'] ?? '') . ' ' . $rProto . ' ' . routerProtocolLabel($rProto)));
+                    $searchText = strtolower(trim(($router['name'] ?? '') . ' ' . ($router['host'] ?? '') . ' ' . ($router['notes'] ?? '') . ' ' . routerRole($router, $routers) . ' ' . $rProto . ' ' . routerProtocolLabel($rProto)));
                     ?>
                     <tr data-search="<?= $escape($searchText) ?>">
                         <td>
@@ -54,7 +54,7 @@ $editingAllowedPlans = parseAllowedPlans($editing['allowedPlans'] ?? []);
                             <div style="margin-top:3px;"><span class="pill <?= routerProtocolUsesTls($rProto) ? 'info' : 'neutral' ?>"><?= $escape(routerProtocolLabel($rProto)) ?></span></div>
                         </td>
                         <td>
-                            <div><span class="pill neutral">Priority <?= (int) ($router['priority'] ?? 1) ?></span> <?= $escape($modeLabels[$router['syncMode'] ?? 'auto'] ?? ($router['syncMode'] ?? 'auto')) ?></div>
+                            <div><?= $roleLabel($router) ?></div>
                             <div class="muted" style="margin-top:3px;">
                                 <?= !empty($router['syncAdd']) ? '+Add ' : '' ?><?= !empty($router['syncUpdate']) ? '~Update ' : '' ?><?= !empty($router['syncRemove']) ? '-Remove' : '' ?>
                                 <?php if ($allowedPlans): ?>
@@ -246,19 +246,19 @@ $editingAllowedPlans = parseAllowedPlans($editing['allowedPlans'] ?? []);
 
             <div class="section-label">Sync Policy &amp; Filtering</div>
             <div class="grid">
+                <?php
+                // New routers default to Mirror once a main router exists.
+                $editingRole = (string) ($editing['routerRole'] ?? ($editing !== null ? routerRole($editing, $routers) : (mainRouter($routers) ? 'mirror' : 'main')));
+                $mirrorOf = $mainRouterName !== '' && $mainRouterName !== (string) ($editing['name'] ?? '') ? $mainRouterName : 'the main router';
+                ?>
                 <div class="field">
-                    <label>Priority</label>
-                    <input class="input" name="priority" type="number" min="1" max="99" value="<?= (int) ($editing['priority'] ?? 1) ?>">
-                    <div class="help">Lowest number syncs from CRM; higher numbers mirror the main router.</div>
-                </div>
-                <div class="field">
-                    <label>Sync Mode</label>
-                    <select class="select" name="syncMode">
-                        <?php foreach (['auto' => 'Auto by priority', 'crm' => 'Always sync from CRM', 'mirror' => 'Mirror the main router', 'read_only' => 'Read-only'] as $value => $label): ?>
-                            <option value="<?= $escape($value) ?>" <?= ($editing['syncMode'] ?? 'auto') === $value ? 'selected' : '' ?>><?= $escape($label) ?></option>
+                    <label>Role</label>
+                    <select class="select" name="routerRole">
+                        <?php foreach (['main' => 'Main: syncs from CRM', 'mirror' => 'Mirror: copies ' . $mirrorOf, 'read_only' => 'Read-only: never changed'] as $value => $label): ?>
+                            <option value="<?= $escape($value) ?>" <?= $editingRole === $value ? 'selected' : '' ?>><?= $escape($label) ?></option>
                         <?php endforeach; ?>
                     </select>
-                    <div class="help">Read-only routers are skipped by scheduled sync and manual pushes.</div>
+                    <div class="help">A mirror gets exactly the accounts on the main router. If the main router is down, mirrors sync from CRM until it is back.</div>
                 </div>
                 <div class="field">
                     <label>Allowed CRM Service Plans (optional)</label>
