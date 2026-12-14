@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400" role="img" aria-labelledby="title desc">
+  <title id="title">UISP User Manager Sync</title>
+  <desc id="desc">Sync PPPoE accounts from UISP CRM to MikroTik RouterOS v7 User Manager: a main router syncs from the CRM, a mirror router copies it, and PPPoE clients authenticate against either.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="0.55" stop-color="#0d2236"/>
+      <stop offset="1" stop-color="#0a3550"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.78" cy="0.35" r="0.55">
+      <stop offset="0" stop-color="#0ea5e9" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7dd3fc"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#94a3b8"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#7dd3fc"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="400" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="400" rx="24" fill="url(#dots)" opacity="0.12"/>
+  <rect width="1280" height="400" rx="24" fill="url(#glow)"/>
+
+  <g font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif">
+    <!-- Left: name and pitch -->
+    <rect x="72" y="64" width="64" height="64" rx="16" fill="url(#mark)"/>
+    <text x="104" y="107" text-anchor="middle" font-size="26" font-weight="800" fill="#ffffff">UM</text>
+    <text x="156" y="92" font-size="15" font-weight="600" letter-spacing="2" fill="#7dd3fc">UISP CRM PLUGIN</text>
+    <text x="156" y="118" font-size="15" fill="#94a3b8">Open source · GPL-2.0</text>
+
+    <text x="72" y="196" font-size="52" font-weight="700" fill="#f8fafc">UISP User Manager Sync</text>
+    <text x="72" y="238" font-size="22" fill="#cbd5e1">Sync PPPoE accounts from UISP CRM into</text>
+    <text x="72" y="268" font-size="22" fill="url(#accent)" font-weight="600">MikroTik RouterOS v7 User Manager</text>
+
+    <g font-size="14" font-weight="600" fill="#e0f2fe">
+      <rect x="72" y="306" width="122" height="34" rx="17" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="133" y="328" text-anchor="middle">Multi-router</text>
+      <rect x="206" y="306" width="160" height="34" rx="17" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="286" y="328" text-anchor="middle">Mirror + failover</text>
+      <rect x="378" y="306" width="168" height="34" rx="17" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="462" y="328" text-anchor="middle">Real-time webhooks</text>
+      <rect x="558" y="306" width="150" height="34" rx="17" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
+      <text x="633" y="328" text-anchor="middle">CRM status tags</text>
+    </g>
+
+    <!-- Right: how data flows -->
+    <g fill="none" stroke="#7dd3fc" stroke-width="2.5" stroke-linecap="round">
+      <path d="M1000 136 C 1000 160, 890 160, 890 184" marker-end="url(#arrow)"/>
+      <path d="M1000 136 C 1000 160, 1110 160, 1110 184" stroke-dasharray="6 7" stroke-opacity="0.55" marker-end="url(#arrow)"/>
+      <path d="M978 226 L 1020 226" marker-end="url(#arrow)"/>
+    </g>
+    <g fill="none" stroke="#94a3b8" stroke-opacity="0.5" stroke-width="1.5">
+      <path d="M890 262 L 842 314"/><path d="M890 262 L 890 314"/><path d="M890 262 L 938 314"/>
+      <path d="M1110 262 L 1062 314"/><path d="M1110 262 L 1110 314"/><path d="M1110 262 L 1158 314"/>
+    </g>
+
+    <rect x="890" y="66" width="220" height="70" rx="14" fill="#0f172a" fill-opacity="0.85" stroke="#38bdf8" stroke-opacity="0.6"/>
+    <text x="1000" y="97" text-anchor="middle" font-size="19" font-weight="700" fill="#f8fafc">UISP CRM</text>
+    <text x="1000" y="120" text-anchor="middle" font-size="13" fill="#94a3b8">services · plans · tags</text>
+
+    <rect x="806" y="188" width="168" height="74" rx="14" fill="#0f172a" fill-opacity="0.85" stroke="#22c55e" stroke-opacity="0.7"/>
+    <text x="890" y="219" text-anchor="middle" font-size="18" font-weight="700" fill="#f8fafc">Main router</text>
+    <text x="890" y="242" text-anchor="middle" font-size="13" fill="#86efac">syncs from CRM</text>
+
+    <rect x="1026" y="188" width="168" height="74" rx="14" fill="#0f172a" fill-opacity="0.85" stroke="#38bdf8" stroke-opacity="0.7"/>
+    <text x="1110" y="219" text-anchor="middle" font-size="18" font-weight="700" fill="#f8fafc">Mirror router</text>
+    <text x="1110" y="242" text-anchor="middle" font-size="13" fill="#7dd3fc">copies the main</text>
+
+    <g fill="#38bdf8">
+      <circle cx="842" cy="322" r="8"/><circle cx="890" cy="322" r="8"/><circle cx="938" cy="322" r="8"/>
+      <circle cx="1062" cy="322" r="8"/><circle cx="1110" cy="322" r="8"/><circle cx="1158" cy="322" r="8"/>
+    </g>
+    <text x="1000" y="360" text-anchor="middle" font-size="14" fill="#94a3b8">PPPoE clients · RADIUS via User Manager</text>
+  </g>
+</svg>
