@@ -52,13 +52,18 @@ It runs entirely inside UISP: no extra server, no database, no dependencies.
 ## How it works
 
 ```mermaid
-flowchart LR
-    CRM["UISP CRM<br/>services · plans · clients"] -- "webhook (real time)<br/>+ scheduled full sync" --> P["UISP User Manager Sync<br/>(this plugin)"]
-    P -- "users & groups" --> M["Main router<br/>User Manager"]
-    M -. "mirror copies<br/>groups and accounts" .-> R["Mirror router<br/>User Manager"]
+flowchart TD
+    CRM["UISP CRM<br/>services · plans · clients"]
+    P["UISP User Manager Sync<br/>(this plugin)"]
+    M["Main router<br/>User Manager"]
+    R["Mirror router<br/>User Manager"]
+    C(("PPPoE clients"))
+    CRM -- "webhook + scheduled sync" --> P
     P -- "status tags" --> CRM
-    C(("PPPoE clients")) --> M
-    C --> R
+    P -- "users and groups" --> M
+    M -. "copied to" .-> R
+    M --- C
+    R --- C
 ```
 
 1. A service changes in CRM. The webhook queues it, and the plugin syncs just that service to every router. The scheduled run does a full sync of everything.
